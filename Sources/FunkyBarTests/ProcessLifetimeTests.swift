@@ -150,4 +150,106 @@ let processLifetimeSuites: [Suite] = [
         }
     },
 
+    Suite("Streaming process lifetime") { s in
+
+        s.test("a source that prints once and exits backs off") { t in
+            // Backoff used to reset on every line, so this restarted at the
+            // initial delay forever: ~24 runs in this window, 170k a day at 0.5s.
+            let count = MainActor.assumeIsolated {
+                let lines = Lines()
+                let policy = StreamingProcess.RestartPolicy(initialDelay: 0.05, maximumDelay: 60, healthyUptime: 10)
+                let stream = StreamingProcess(executable: "/bin/sh", arguments: ["-c", "echo x"],
+                                              restart: policy) { lines.values.append($0) }
+                stream.start()
+                spin(for: 1.2)
+                stream.stop()
+                return lines.values.count
+            }
+            // Spawns at 0, .05, .15, .35, .75; the next would be at 1.55.
+            t.expect((3 ... 6).contains(count), "\(count) runs in 1.2s")
+        }
+
+        s.test("a source that stayed up restarts promptly") { t in
+            let count = MainActor.assumeIsolated {
+                let lines = Lines()
+                let policy = StreamingProcess.RestartPolicy(initialDelay: 0.02, maximumDelay: 60, healthyUptime: 0.1)
+                let stream = StreamingProcess(executable: "/bin/sh", arguments: ["-c", "echo x; sleep 0.15"],
+                                              restart: policy) { lines.values.append($0) }
+                stream.start()
+                spin(for: 2)
+                stream.stop()
+                return lines.values.count
+            }
+            // About 11 with the reset, 6 if backoff kept doubling.
+            t.expect(count >= 9, "\(count) runs in 2s; a healthy run did not reset backoff")
+        }
+
+        s.test("a restart from before stop() does not leak into the next start()") { t in
+            let (pids, leaked) = MainActor.assumeIsolated { () -> ([pid_t], [pid_t]) in
+                let lines = Lines()
+                // Each run lasts 0.2s and restarts after 0.3s, then 0.6s.
+                let policy = StreamingProcess.RestartPolicy(initialDelay: 0.3, maximumDelay: 60, healthyUptime: 10)
+                let stream = StreamingProcess(executable: "/bin/sh", arguments: ["-c", "echo $$; exec sleep 0.2"],
+                                              restart: policy) { lines.values.append($0) }
+                stream.start()
+                _ = spinUntil { lines.pids.count == 1 }
+                stream.stop()
+                stream.start()
+                _ = spinUntil { lines.pids.count == 2 }
+                // The stopped child's reader used to schedule its own restart
+                // into the new run: a second restart chain per stop/start (a
+                // config reload), each one spawning outside the backoff.
+                // Expected here: the replacement at 0, one restart at 0.5,
+                // the next not before 1.3. The stale chain added one at 0.3.
+                spin(for: 1.0)
+                let pids = lines.pids
+                stream.stop()
+                _ = spinUntil { lines.pids.allSatisfy(isGone) }
+                let leaked = lines.pids.filter { !isGone($0) }
+                for pid in leaked { Darwin.kill(-pid, SIGKILL); Darwin.kill(pid, SIGKILL) }
+                return (pids, leaked)
+            }
+            t.expectEqual(pids.count, 3, "children: \(pids)")
+            t.expectEqual(leaked, [], "children that survived stop()")
+        }
+
+        s.test("an immediate restart does not spare a child that ignores TERM") { t in
+            let (first, gone) = MainActor.assumeIsolated { () -> (pid_t, Bool) in
+                let lines = Lines()
+                let stream = StreamingProcess(executable: "/bin/sh", arguments: ["-c",
+                    "trap '' TERM; echo $$; while :; do sleep 1; done"
+                ]) { lines.values.append($0) }
+                stream.start()
+                _ = spinUntil { !lines.pids.isEmpty }
+                let first = lines.pids.first ?? 0
+                stream.stop()
+                stream.start()
+                // The delayed SIGKILL used to check `stopped`, which start()
+                // had already cleared.
+                let gone = spinUntil { isGone(first) }
+                stream.stop()
+                _ = spinUntil { lines.pids.allSatisfy(isGone) }
+                for pid in lines.pids + [first] where pid > 0 && !isGone(pid) { Darwin.kill(-pid, SIGKILL) }
+                return (first, gone)
+            }
+            t.expect(first > 0, "the stream never reported its pid")
+            t.expect(gone, "a TERM-ignoring child survived stop() followed by start()")
+        }
+
+        s.test("stream children start with default signal dispositions") { t in
+            let lines = MainActor.assumeIsolated { () -> [String] in
+                let previous = signal(SIGTERM, SIG_IGN)
+                defer { signal(SIGTERM, previous) }
+                let lines = Lines()
+                let stream = StreamingProcess(executable: "/bin/sh", arguments: ["-c",
+                    "kill -TERM $$; echo survived"
+                ]) { lines.values.append($0) }
+                stream.start()
+                spin(for: 0.3)
+                stream.stop()
+                return lines.values
+            }
+            t.expectEqual(lines, [])
+        }
+    },
 ]
