@@ -85,7 +85,9 @@ final class BarRuntime {
         var parserWarnings: [ConfigDiagnostic] = []
         do {
             table = try TOMLParser.parse(source, warnings: &parserWarnings)
-        } catch let diagnostics as ConfigDiagnostics {
+        } catch let error as ConfigDiagnostics {
+            // Warnings found before the error are still worth seeing.
+            let diagnostics = ConfigDiagnostics(parserWarnings + error.items)
             FileHandle.standardError.write(
                 Data(diagnostics.render(path: path, source: source).utf8)
             )

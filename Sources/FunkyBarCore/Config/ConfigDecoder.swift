@@ -172,6 +172,8 @@ public enum ConfigDecoder {
                 reader.sink.warn("'\(reader.path).max_chars' must not be negative, got \(max)",
                                  at: reader.table["max_chars"]?.location ?? reader.location,
                                  hint: "treated as no limit; use 0 to say so")
+                // Also lifts an inherited cap, as 0 does.
+                spec.maxCharacters = nil
             } else {
                 spec.maxCharacters = max == 0 ? nil : max
             }

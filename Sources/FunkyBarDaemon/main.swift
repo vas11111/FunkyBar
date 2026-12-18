@@ -77,9 +77,9 @@ if arguments.contains("--capture-popup"), !arguments.contains("--capture") {
 // in CI.
 if arguments.contains("--check") {
     var source = ""
+    var parserWarnings: [ConfigDiagnostic] = []
     do {
         source = try ConfigFile.read(configPath)
-        var parserWarnings: [ConfigDiagnostic] = []
         let table = try TOMLParser.parse(source, warnings: &parserWarnings)
         let outcome = ConfigDecoder.decode(table, parserWarnings: parserWarnings)
         if !outcome.diagnostics.isEmpty {
@@ -94,7 +94,9 @@ if arguments.contains("--check") {
         }
         exit(1)
     } catch let diagnostics as ConfigDiagnostics {
-        print(diagnostics.render(path: configPath, source: source), terminator: "")
+        // Warnings found before the error are still worth seeing.
+        print(ConfigDiagnostics(parserWarnings + diagnostics.items).render(path: configPath, source: source),
+              terminator: "")
         exit(1)
     } catch {
         FileHandle.standardError.write(Data("funkybar: \(error)\n".utf8))

@@ -205,6 +205,7 @@ public struct TOMLParser {
                     "table '\(key)' was already defined with dotted keys and cannot be redefined with a header",
                     at: keyLocation, instead: "merged into the existing table")
                 existing.origin = .header
+                existing.location = start
                 return existing
             case .dotted:
                 // `[t]` / `b.c = 1` / `[t.b]` used to merge silently.

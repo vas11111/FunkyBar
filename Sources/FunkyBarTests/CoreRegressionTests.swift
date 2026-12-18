@@ -244,7 +244,11 @@ let coreLenientLoadingTests = Suite("Core regressions: lenient loading") { s in
         t.expectEqual(last.keys, ["x", "y"], "the dotted key lands on the last element")
         t.expectEqual(w3.count, 1)
 
-        // A real redefinition is still an error.
+        // A real redefinition is still an error, located at the header that
+        // took the table over, not at the dotted key.
+        var redefined: [ConfigDiagnostic] = []
+        let error = try t.expectThrows({ _ = try TOMLParser.parse("a.b = 1\n[a]\n[a]\n", warnings: &redefined) })
+        t.expectContains((error as? ConfigDiagnostics)?.items.first?.hint ?? "", "line 2")
         var warnings: [ConfigDiagnostic] = []
         try t.expectThrows({ _ = try TOMLParser.parse("[a]\nx = 1\n[a]\ny = 2\n", warnings: &warnings) }, "[a] twice")
     }
@@ -577,6 +581,14 @@ let coreLayoutRegressionTests = Suite("Core regressions: ids and geometry") { s 
         t.expectEqual(messages(negative.diagnostics.errors), [])
         t.expectContains(try t.require(negative.diagnostics.warnings.first).message, "must not be negative")
         t.expectNil(negative.config.item(withID: "x")?.label.maxCharacters)
+        let inherited = try decode("""
+        [defaults.label]
+        max_chars = 8
+        [[item]]
+        id = "x"
+        label = { text = "hello world", max_chars = -1 }
+        """)
+        t.expectNil(inherited.config.item(withID: "x")?.label.maxCharacters, "a negative cap lifts an inherited one")
 
         let zero = try decode("""
         [defaults.label]
