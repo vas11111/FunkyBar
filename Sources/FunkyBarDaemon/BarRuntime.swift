@@ -44,8 +44,10 @@ final class BarRuntime {
                 MainActor.assumeIsolated {
                     guard let self, self.isRunning, self.generation == generation,
                           let provider = self.providers[providerID],
-                          let update = provider.refresh() else { return }
-                    self.ingest(update)
+                          let update = provider.refresh(),
+                          // ingest already pushed any new rows to the popup;
+                          // an unchanged snapshot needs no layout pass.
+                          self.ingest(update) else { return }
                     self.rebuild()
                 }
             }
@@ -101,9 +103,11 @@ final class BarRuntime {
 
         config = outcome.config
         controller.resetContent()
-        controller.apply(config: config.bar)
         rebuildProviders()
-        rebuild()
+        // Config and nodes together, after the providers' first refresh has
+        // filled the inputs: one layout pass, so unchanged items keep their
+        // layers and the bar never shows a frame without its items.
+        controller.apply(config: config.bar, nodes: ConfigResolver.resolve(config, inputs: inputs))
         return outcome.diagnostics
     }
 
@@ -244,14 +248,21 @@ final class BarRuntime {
         if Self.traceEvents {
             FileHandle.standardError.write(Data("event: \(event.itemID) \(event.kind)\n".utf8))
         }
-        // A popup with trigger = "hover" opens on enter. Without this the
-        // option decoded fine and then did nothing.
-        if case .hoverEnter = event.kind {
+        // A popup with trigger = "hover" opens on enter and closes a moment
+        // after the pointer leaves both the item and the popup. The controller
+        // decides the close; it ignores exits from items without one.
+        switch event.kind {
+        case .hoverEnter:
             if let item = config.item(withID: event.itemID),
                item.popup?.trigger == .hover {
-                controller.togglePopup(for: event.itemID, config: config, on: event.displayID)
+                controller.hoverEntered(event.itemID, config: config, on: event.displayID)
             }
             return
+        case .hoverExit:
+            controller.hoverExited(event.itemID)
+            return
+        case .click, .scroll:
+            break
         }
 
         guard case .click(let button) = event.kind else { return }
@@ -341,6 +352,9 @@ final class BarRuntime {
     // MARK: - Introspection
 
     var displayCount: Int { controller.displayCount }
+
+    /// The bar config in force, for the self-test's expectations.
+    var barConfig: BarConfig { config.bar }
 
     @discardableResult
     func capture(to path: String) -> Bool { controller.capture(to: path) }

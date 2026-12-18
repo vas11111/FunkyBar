@@ -2,6 +2,37 @@ import AppKit
 import FunkyBarCore
 import ImageIO
 
+/// Decoded artwork, shared by every display's tree.
+///
+/// Each tree used to own its own cache, so N displays decoded and held each
+/// image N times. One cache owned by the controller decodes once.
+@MainActor
+@_spi(Testing) public final class ImageCache {
+    private let cache = NSCache<NSString, CGImage>()
+
+    public init() {
+        cache.countLimit = 64
+        cache.totalCostLimit = 32 * 1024 * 1024
+    }
+
+    func image(at path: String) -> CGImage? {
+        if let cached = cache.object(forKey: path as NSString) { return cached }
+        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, width <= 8192, height <= 8192,
+              width * height <= 16 * 1024 * 1024,
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else { return nil }
+        RenderCounters.countImageDecode()
+        cache.setObject(cgImage, forKey: path as NSString, cost: width * height * 4)
+        return cgImage
+    }
+
+    public func invalidate() { cache.removeAllObjects() }
+}
+
 /// Owns the CALayer tree for one bar and applies layouts to it.
 ///
 /// The whole tree lives in a single window. Upstream creates one SkyLight
@@ -13,21 +44,33 @@ import ImageIO
 /// changed, so an unchanged clock string costs a handful of comparisons and no
 /// redraw at all.
 @MainActor
-final class BarLayerTree {
+@_spi(Testing) public final class BarLayerTree {
 
     private struct ItemLayers {
         var background: CALayer?
         var icon: TextLayer?
         var label: TextLayer?
-
-        // Last applied values, for diffing.
-        var iconText: String = ""
-        var labelText: String = ""
-        var iconFont: FontSpec = .systemDefault
-        var labelFont: FontSpec = .systemDefault
     }
 
-    let root: CALayer
+    /// What was last applied to a background layer, for the properties that
+    /// cannot be compared on the layer itself cheaply.
+    private struct BackgroundState {
+        /// Artwork child, its source path and pixel size. The path is what
+        /// lets an unchanged image skip the cache lookup and the `contents`
+        /// assignment, which otherwise happened on every update.
+        var image: CALayer?
+        var imagePath: String?
+        var imagePixels: CGSize = .zero
+        /// Size and radius the current `shadowPath` was built for.
+        var shadowGeometry: ShadowGeometry?
+    }
+
+    private struct ShadowGeometry: Equatable {
+        let size: CGSize
+        let radius: CGFloat
+    }
+
+    @_spi(Testing) public let root: CALayer
     private let barBackground = CALayer()
     private let groupBackgrounds = CALayer()
     private let itemBackgrounds = CALayer()
@@ -35,19 +78,21 @@ final class BarLayerTree {
 
     private var items: [String: ItemLayers] = [:]
     private var groups: [String: CALayer] = [:]
-    private let imageCache = NSCache<NSString, CGImage>()
-    /// Child artwork layers, keyed by the background layer that owns them.
-    private var imageLayers: [ObjectIdentifier: CALayer] = [:]
+    private let images: ImageCache
+    /// Per background layer, keyed by the layer's identity.
+    private var backgrounds: [ObjectIdentifier: BackgroundState] = [:]
 
-    private let shaper = CoreTextShaper()
+    private let shapes: ShapedTextCache
     private var scale: CGFloat = 2
     var allowsFontSmoothing = false
     static let traceText = ProcessInfo.processInfo.environment["FUNKYBAR_DEBUG_TEXT"] == "1"
 
-    init(root: CALayer) {
+    /// `shapes` and `images` are shared across displays by the controller; a
+    /// tree made on its own gets private ones.
+    public init(root: CALayer, shapes: ShapedTextCache = ShapedTextCache(), images: ImageCache = ImageCache()) {
         self.root = root
-        imageCache.countLimit = 64
-        imageCache.totalCostLimit = 32 * 1024 * 1024
+        self.shapes = shapes
+        self.images = images
         root.addSublayer(barBackground)
         // Three flat containers rather than nesting: group backgrounds must sit
         // under every item, and z-order is then a property of the container
@@ -68,25 +113,33 @@ final class BarLayerTree {
 
     private func applyScale(to layer: CALayer) {
         layer.contentsScale = scale
+        // Drawn content is rasterised at the scale it was drawn at; without a
+        // redraw a text layer keeps its old bitmap at the new scale.
+        if layer is TextLayer { layer.setNeedsDisplay() }
         for sublayer in layer.sublayers ?? [] { applyScale(to: sublayer) }
     }
 
     // MARK: - Apply
 
-    func apply(layout: BarLayout, nodes: [ResolvedNode], config: BarConfig) {
+    public func apply(layout: BarLayout, nodes: [ResolvedNode], config: BarConfig) {
         CATransaction.begin()
         // Implicit animations on a status bar read as lag, not polish.
         CATransaction.setDisableActions(true)
 
-        barBackground.frame = layout.bounds
-        barBackground.contentsScale = scale
-        barBackground.backgroundColor = config.color.cgColor
-        barBackground.borderColor = config.borderColor.cgColor
-        barBackground.borderWidth = CGFloat(config.borderWidth)
-        barBackground.cornerRadius = CGFloat(config.corner.radius)
-        barBackground.cornerCurve = config.corner.style == .squircle ? .continuous : .circular
+        if barBackground.frame != layout.bounds { barBackground.frame = layout.bounds }
+        if barBackground.contentsScale != scale { barBackground.contentsScale = scale }
+        let barColor = config.color.cgColor
+        if barBackground.backgroundColor != barColor { barBackground.backgroundColor = barColor }
+        let barBorder = config.borderColor.cgColor
+        if barBackground.borderColor != barBorder { barBackground.borderColor = barBorder }
+        let barBorderWidth = CGFloat(config.borderWidth)
+        if barBackground.borderWidth != barBorderWidth { barBackground.borderWidth = barBorderWidth }
+        let barRadius = CGFloat(config.corner.radius)
+        if barBackground.cornerRadius != barRadius { barBackground.cornerRadius = barRadius }
+        let barCurve: CALayerCornerCurve = config.corner.style == .squircle ? .continuous : .circular
+        if barBackground.cornerCurve != barCurve { barBackground.cornerCurve = barCurve }
 
-        for container in [groupBackgrounds, itemBackgrounds, textLayer] {
+        for container in [groupBackgrounds, itemBackgrounds, textLayer] where container.frame != layout.bounds {
             container.frame = layout.bounds
         }
 
@@ -169,42 +222,35 @@ final class BarLayerTree {
             layers.background = nil
         }
 
-        // Icon
+        // Text comes from the controller's shared cache, which layout already
+        // filled while measuring: an unchanged string is a dictionary hit and
+        // the same CTLine, so TextLayer sees no change and does not redraw.
+        // A changed string was shaped once for layout and is reused by every
+        // display rather than shaped again per tree.
         if item.hasIcon {
             let layer = layers.icon ?? makeTextLayer()
             layer.allowsFontSmoothing = allowsFontSmoothing
             layers.icon = layer
-            if layers.iconText != item.icon || layers.iconFont != item.iconFont {
-                layer.shaped = shaper.shape(item.icon, font: item.iconFont)
-                layers.iconText = item.icon
-                layers.iconFont = item.iconFont
-            }
+            layer.shaped = shapes.shaped(item.icon, font: item.iconFont)
             let cgColor = item.iconColor.cgColor
             if layer.color != cgColor { layer.color = cgColor }
             place(layer, layoutRect: frame.icon)
         } else {
             layers.icon?.removeFromSuperlayer()
             layers.icon = nil
-            layers.iconText = ""
         }
 
-        // Label
         if item.hasLabel {
             let layer = layers.label ?? makeTextLayer()
             layer.allowsFontSmoothing = allowsFontSmoothing
             layers.label = layer
-            if layers.labelText != item.label || layers.labelFont != item.labelFont {
-                layer.shaped = shaper.shape(item.label, font: item.labelFont)
-                layers.labelText = item.label
-                layers.labelFont = item.labelFont
-            }
+            layer.shaped = shapes.shaped(item.label, font: item.labelFont)
             let cgColor = item.labelColor.cgColor
             if layer.color != cgColor { layer.color = cgColor }
             place(layer, layoutRect: frame.label)
         } else {
             layers.label?.removeFromSuperlayer()
             layers.label = nil
-            layers.labelText = ""
         }
 
         items[frame.id] = layers
@@ -272,95 +318,144 @@ final class BarLayerTree {
     }
 
     private func configure(_ layer: CALayer, frame: CGRect, style: StyleSpec) {
+        let key = ObjectIdentifier(layer)
+        var state = backgrounds[key] ?? BackgroundState()
+        defer { backgrounds[key] = state }
+
         if layer.frame != frame { layer.frame = frame }
 
         let background = style.color.cgColor
         if layer.backgroundColor != background { layer.backgroundColor = background }
 
         let radius = CGFloat(style.corner.radius)
-        if layer.cornerRadius != radius {
-            layer.cornerRadius = radius
-        }
-        layer.cornerCurve = style.corner.style == .squircle ? .continuous : .circular
+        if layer.cornerRadius != radius { layer.cornerRadius = radius }
+        let curve: CALayerCornerCurve = style.corner.style == .squircle ? .continuous : .circular
+        if layer.cornerCurve != curve { layer.cornerCurve = curve }
 
         let borderWidth = CGFloat(style.borderWidth)
         if layer.borderWidth != borderWidth { layer.borderWidth = borderWidth }
         let borderColor = style.borderColor.cgColor
         if layer.borderColor != borderColor { layer.borderColor = borderColor }
 
-        // The image is a child layer rather than the background's `contents`.
-        // Setting `contents` would stretch the artwork to the whole pill and
-        // leave `scale` and `offset` with nothing to act on; a child layer can
-        // be sized to the artwork's natural size and placed independently.
-        if let image = style.image, let path = image.loadPath, let cgImage = loadImage(path) {
-            let child = imageChild(of: layer)
-            child.contents = cgImage
-            child.contentsGravity = .resizeAspect
-
-            // Artwork pixel dimensions map to points 1:1 before `scale`, which
-            // is what sketchybar does: a 40px coin at scale 0.38 is 15.2pt.
-            // Dividing by the backing scale here would halve every image on a
-            // retina display.
-            let natural = CGSize(width: cgImage.width, height: cgImage.height)
-            let factor = CGFloat(image.scale)
-            let size = CGSize(width: natural.width * factor, height: natural.height * factor)
-
-            // Leading edge, vertically centred: the artwork is an icon sitting
-            // to the left of the label, which reserves room with its padding.
-            child.frame = CGRect(
-                x: CGFloat(image.offset.x),
-                y: (layer.bounds.height - size.height) / 2 + CGFloat(image.offset.y),
-                width: size.width,
-                height: size.height
-            )
-        } else {
-            let key = ObjectIdentifier(layer)
-            imageLayers[key]?.removeFromSuperlayer()
-            imageLayers.removeValue(forKey: key)
-        }
-
-        if let shadow = style.shadow {
-            layer.shadowColor = shadow.color.cgColor
-            layer.shadowRadius = CGFloat(shadow.radius)
-            layer.shadowOpacity = Float(shadow.opacity)
-            layer.shadowOffset = CGSize(width: shadow.offset.x, height: shadow.offset.y)
-        } else if layer.shadowOpacity != 0 {
-            layer.shadowOpacity = 0
-        }
+        applyImage(style.image, to: layer, state: &state)
+        applyShadow(style, to: layer, frame: frame, radius: radius, state: &state)
     }
 
-    private func imageChild(of parent: CALayer) -> CALayer {
-        let key = ObjectIdentifier(parent)
-        if let existing = imageLayers[key] { return existing }
+    // The image is a child layer rather than the background's `contents`.
+    // Setting `contents` would stretch the artwork to the whole pill and leave
+    // `scale` and `offset` with nothing to act on; a child layer can be sized
+    // to the artwork's natural size and placed independently.
+    private func applyImage(_ image: ImageSpec?, to layer: CALayer, state: inout BackgroundState) {
+        guard let image, let path = image.loadPath else {
+            state.image?.removeFromSuperlayer()
+            state.image = nil
+            state.imagePath = nil
+            return
+        }
+
+        // Only a new path, or one that failed to load last time, goes to the
+        // cache. A missing file is retried on each update on purpose: artwork
+        // written by a provider after startup must still appear.
+        if state.imagePath != path || state.image == nil {
+            if let cgImage = images.image(at: path) {
+                let child = state.image ?? makeImageChild(of: layer)
+                state.image = child
+                child.contents = cgImage
+                RenderCounters.countImageAssign()
+                state.imagePath = path
+                state.imagePixels = CGSize(width: cgImage.width, height: cgImage.height)
+            } else {
+                state.image?.removeFromSuperlayer()
+                state.image = nil
+                state.imagePath = nil
+                return
+            }
+        }
+        guard let child = state.image else { return }
+
+        // Artwork pixel dimensions map to points 1:1 before `scale`, which is
+        // what sketchybar does: a 40px coin at scale 0.38 is 15.2pt. Dividing
+        // by the backing scale here would halve every image on a retina
+        // display.
+        let factor = CGFloat(image.scale)
+        let size = CGSize(width: state.imagePixels.width * factor, height: state.imagePixels.height * factor)
+
+        // Leading edge, vertically centred: the artwork is an icon sitting to
+        // the left of the label, which reserves room with its padding.
+        let frame = CGRect(
+            x: CGFloat(image.offset.x),
+            y: (layer.bounds.height - size.height) / 2 + CGFloat(image.offset.y),
+            width: size.width,
+            height: size.height
+        )
+        if child.frame != frame { child.frame = frame }
+    }
+
+    private func applyShadow(_ style: StyleSpec, to layer: CALayer, frame: CGRect, radius: CGFloat,
+                             state: inout BackgroundState) {
+        guard let shadow = style.shadow else {
+            if layer.shadowOpacity != 0 { layer.shadowOpacity = 0 }
+            if layer.shadowPath != nil { layer.shadowPath = nil }
+            state.shadowGeometry = nil
+            return
+        }
+
+        let color = shadow.color.cgColor
+        if layer.shadowColor != color { layer.shadowColor = color }
+        let blur = CGFloat(shadow.radius)
+        if layer.shadowRadius != blur { layer.shadowRadius = blur }
+        let opacity = Float(shadow.opacity)
+        if layer.shadowOpacity != opacity { layer.shadowOpacity = opacity }
+        let offset = CGSize(width: shadow.offset.x, height: shadow.offset.y)
+        if layer.shadowOffset != offset { layer.shadowOffset = offset }
+
+        // Without a shadowPath the compositor derives the shadow from the
+        // layer's rendered alpha, which is an offscreen pass on every frame
+        // the layer is composited. An opaque fill's alpha is exactly the
+        // rounded rect, so the path is equivalent there. A translucent or
+        // clear fill casts a shadow only where its border or artwork is, and
+        // a filled path would change that look, so those keep the derived
+        // shadow and its cost.
+        guard style.color.alpha >= 1 else {
+            if layer.shadowPath != nil { layer.shadowPath = nil }
+            state.shadowGeometry = nil
+            return
+        }
+        let geometry = ShadowGeometry(size: frame.size, radius: radius)
+        guard state.shadowGeometry != geometry else { return }
+        state.shadowGeometry = geometry
+        let bounds = CGRect(origin: .zero, size: frame.size)
+        // CGPath traps on a corner larger than half a side.
+        let corner = max(0, min(radius, bounds.width / 2, bounds.height / 2))
+        layer.shadowPath = CGPath(roundedRect: bounds, cornerWidth: corner, cornerHeight: corner, transform: nil)
+    }
+
+    private func makeImageChild(of parent: CALayer) -> CALayer {
         let child = CALayer()
         child.contentsScale = scale
+        child.contentsGravity = .resizeAspect
         child.actions = ["contents": NSNull(), "position": NSNull(), "bounds": NSNull()]
         parent.addSublayer(child)
-        imageLayers[key] = child
         return child
-    }
-
-    private func loadImage(_ path: String) -> CGImage? {
-        if let cached = imageCache.object(forKey: path as NSString) { return cached }
-        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int,
-              width > 0, height > 0, width <= 8192, height <= 8192,
-              width * height <= 16 * 1024 * 1024,
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else { return nil }
-        imageCache.setObject(cgImage, forKey: path as NSString, cost: width * height * 4)
-        return cgImage
     }
 
     private func removeBackground(_ layer: CALayer?) {
         guard let layer else { return }
-        imageLayers.removeValue(forKey: ObjectIdentifier(layer))?.removeFromSuperlayer()
+        backgrounds.removeValue(forKey: ObjectIdentifier(layer))?.image?.removeFromSuperlayer()
         layer.removeFromSuperlayer()
     }
 
-    func invalidateImageCache() {
-        imageCache.removeAllObjects()
+    /// Makes the next apply look every image up again, after the shared
+    /// cache was cleared by a reload. Child layers keep their contents until
+    /// then, so a reload never blanks the artwork for a frame.
+    @_spi(Testing) public func forgetAppliedImages() {
+        for key in backgrounds.keys { backgrounds[key]?.imagePath = nil }
     }
+
+    /// Diagnostics for tests: how many artwork layers this tree holds.
+    @_spi(Testing) public var imageLayerCount: Int {
+        backgrounds.values.filter { $0.image != nil }.count
+    }
+
+    @_spi(Testing) public var itemCount: Int { items.count }
 }

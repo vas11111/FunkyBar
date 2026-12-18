@@ -35,7 +35,7 @@ final class BarDisplay {
     private(set) var screen: NSScreen
     private(set) var lastLayout: BarLayout?
 
-    init(screen: NSScreen, config: BarConfig) {
+    init(screen: NSScreen, config: BarConfig, shapes: ShapedTextCache, images: ImageCache) {
         self.screen = screen
         let frame = BarDisplay.frame(for: screen, config: config)
 
@@ -43,7 +43,7 @@ final class BarDisplay {
         view = BarView(frame: CGRect(origin: .zero, size: frame.size))
         panel.contentView = view
 
-        tree = BarLayerTree(root: view.layer!)
+        tree = BarLayerTree(root: view.layer!, shapes: shapes, images: images)
         tree.setContentsScale(BarDisplay.renderScale(for: screen))
     }
 
@@ -80,8 +80,11 @@ final class BarDisplay {
         let frame = BarDisplay.frame(for: screen, config: config)
         if panel.frame != frame {
             panel.setFrame(frame, display: false)
-            view.frame = CGRect(origin: .zero, size: frame.size)
         }
+        // Checked separately: AppKit can resize the content view on its own
+        // when the frame changes, and a mismatch here misplaces every item.
+        let viewFrame = CGRect(origin: .zero, size: frame.size)
+        if view.frame != viewFrame { view.frame = viewFrame }
         panel.apply(config)
         tree.setContentsScale(BarDisplay.renderScale(for: screen))
     }
@@ -102,7 +105,7 @@ final class BarDisplay {
         tree.apply(layout: result, nodes: nodes, config: config)
     }
 
-    func invalidateImages() { tree.invalidateImageCache() }
+    func invalidateImages() { tree.forgetAppliedImages() }
 
     /// The topmost item under a point, or nil.
     func hitTest(_ point: CGPoint) -> String? {
@@ -128,7 +131,11 @@ public final class BarController {
     private var displays: [CGDirectDisplayID: BarDisplay] = [:]
     private var config: BarConfig
     private var nodes: [ResolvedNode] = []
-    private let measuring: CachingTextMeasurer
+    /// One shaping cache and one image cache for every display and popup.
+    /// The shaping cache is also the layout measurer, so a string shaped to
+    /// measure it is the same one drawn on each display.
+    private let measuring = ShapedTextCache()
+    private let images = ImageCache()
     private var hovered: String?
     private var hoveredDisplay: CGDirectDisplayID?
     private var hoverWork: DispatchWorkItem?
@@ -138,6 +145,13 @@ public final class BarController {
     private var outsideClickMonitor: Any?
     private var pointerMonitor: Any?
     private var popupTimeout: DispatchWorkItem?
+    private var hoverPopup = HoverPopupState()
+    private var hoverCloseWork: DispatchWorkItem?
+    /// How long a hover popup survives the pointer leaving it or its item, so
+    /// crossing the gap between the two does not close it.
+    public var hoverCloseGrace: TimeInterval = 0.3
+    /// Whether any panel currently takes mouse events, for the early-out.
+    private var anyPanelInteractive = false
 
     /// Fired when a popup row with an action is clicked.
     public var onPopupAction: ((String, String) -> Void)?
@@ -146,7 +160,6 @@ public final class BarController {
 
     public init(config: BarConfig = BarConfig()) {
         self.config = config
-        self.measuring = CachingTextMeasurer(CoreTextMeasurer())
         observeScreenChanges()
         observePointer()
     }
@@ -175,27 +188,43 @@ public final class BarController {
     }
 
     private func pointerMoved(to screenPoint: CGPoint) {
+        // The global monitor fires on every pointer move anywhere on the
+        // system. Away from every bar, with nothing hovered and every panel
+        // already click-through, there is nothing to update.
+        if hovered == nil, !anyPanelInteractive,
+           !displays.values.contains(where: { $0.panel.frame.containsPointer(screenPoint) }) {
+            return
+        }
+
         var hitItem: String?
         var hitDisplay: CGDirectDisplayID?
+        var interactive = false
 
         for (id, display) in displays {
-            guard display.panel.frame.contains(screenPoint) else {
-                display.panel.ignoresMouseEvents = true
-                continue
+            let frame = display.panel.frame
+            var item: String?
+            if frame.containsPointer(screenPoint) {
+                // The layout's hit test is half-open, and the pointer at the
+                // very top of a screen reports y == maxY, so pull it inside.
+                let local = CGPoint(
+                    x: screenPoint.x - frame.minX,
+                    y: min(screenPoint.y - frame.minY, frame.height.nextDown)
+                )
+                item = display.hitTest(local)
             }
-            let local = CGPoint(
-                x: screenPoint.x - display.panel.frame.minX,
-                y: screenPoint.y - display.panel.frame.minY
-            )
-            let item = display.hitTest(local)
             // Interactive only over an item; everywhere else the pointer falls
-            // through to whatever is beneath, including the menu bar.
-            display.panel.ignoresMouseEvents = (item == nil)
+            // through to whatever is beneath, including the menu bar. Compared
+            // first because the setter reaches the window server, and this
+            // ran for every panel on every system-wide mouse move.
+            let ignores = item == nil
+            if display.panel.ignoresMouseEvents != ignores { display.panel.ignoresMouseEvents = ignores }
+            if !ignores { interactive = true }
             if let item {
                 hitItem = item
                 hitDisplay = id
             }
         }
+        anyPanelInteractive = interactive
 
         guard hitItem != hovered || hitDisplay != hoveredDisplay else { return }
         hoverWork?.cancel()
@@ -222,24 +251,63 @@ public final class BarController {
     // MARK: - Config
 
     public func apply(config newConfig: BarConfig) {
+        apply(config: newConfig, nodes: nodes)
+    }
+
+    /// Applies a reloaded config together with the nodes resolved from it,
+    /// in one layout pass and one transaction per display.
+    ///
+    /// A reload used to clear the nodes, redraw the new config with no items
+    /// (removing every item layer), and only then re-resolve and recreate them
+    /// all on the next turn. That could present a blank bar for a frame on
+    /// every save of the config, and threw away layers that had not changed.
+    public func apply(config newConfig: BarConfig, nodes newNodes: [ResolvedNode]) {
         config = newConfig
-        // A reload may have changed fonts or sizes, and rebuilding the
-        // measurement cache costs far less than shipping stale metrics.
+        nodes = newNodes
+        // A reload may have changed fonts or sizes, or installed a font that
+        // was missing, and rebuilding these caches costs far less than
+        // shipping stale metrics or a stale fallback.
+        FontResolver.invalidate()
         measuring.invalidate()
+        images.invalidate()
         for display in displays.values { display.invalidateImages() }
+        // Repositions every existing display and creates any new one.
         syncDisplays()
-        for display in displays.values { display.reposition(config: config) }
         redraw()
+        prunePopups()
     }
 
     public func apply(nodes newNodes: [ResolvedNode]) {
         guard nodes != newNodes else { return }
         nodes = newNodes
         redraw()
+        prunePopups()
         guard !isSuspended else { return }
         // A visible popup must follow its provider, not freeze at whatever was
-        // true when it opened.
+        // true when it opened. The popup compares its inputs, so a tick that
+        // changed some other item costs a comparison here, not a redraw.
         for (id, popup) in popups where popup.isVisible { refreshPopup(id) }
+    }
+
+    /// Drops popup windows whose item no longer exists.
+    ///
+    /// A repeated item's clones come and go with its provider, and each
+    /// opened clone left a panel behind until the next reload.
+    private func prunePopups() {
+        guard !popups.isEmpty else { return }
+        var live = Set<String>()
+        for node in nodes {
+            switch node {
+            case .item(let item): live.insert(item.id)
+            case .group(let group): for item in group.items { live.insert(item.id) }
+            }
+        }
+        for (id, popup) in popups where !live.contains(id) {
+            closePopup(id)
+            popup.close()
+            popups.removeValue(forKey: id)
+            popupDisplay.removeValue(forKey: id)
+        }
     }
 
     /// Latest popup contents for an item, supplied by its provider.
@@ -257,11 +325,14 @@ public final class BarController {
         popupRows.removeAll()
         popupDisplay.removeAll()
         popupConfig = nil
-        nodes.removeAll()
+        // The nodes stay: the reload applies its own in one pass, and until
+        // then the bar keeps showing what it had rather than nothing.
         hovered = nil
         hoveredDisplay = nil
         hoverWork?.cancel()
         hoverWork = nil
+        cancelHoverClose()
+        hoverPopup = HoverPopupState()
     }
 
     // MARK: - Popups
@@ -272,6 +343,53 @@ public final class BarController {
         } else {
             openPopup(itemID, config: config, on: displayID)
         }
+    }
+
+    // MARK: Hover popups
+
+    /// The pointer settled on an item whose popup opens on hover.
+    ///
+    /// Opens, never toggles. Toggling closed the popup when the pointer came
+    /// back to the item, and nothing closed it when the pointer simply left,
+    /// since the default dismissal is a click outside.
+    public func hoverEntered(_ itemID: String, config: Config, on displayID: CGDirectDisplayID = 0) {
+        cancelHoverClose()
+        let isOpen = popups[itemID]?.isVisible == true
+        guard hoverPopup.enter(itemID, isOpen: isOpen) else { return }
+        openPopup(itemID, config: config, on: displayID)
+        // Opening can fail (no layout yet, suspended); do not remember a
+        // popup that is not there.
+        if popups[itemID]?.isVisible != true { hoverPopup.closed(itemID) }
+    }
+
+    /// The pointer left an item. Closes its hover popup after a grace period
+    /// unless the pointer is back on the item or inside the popup by then.
+    public func hoverExited(_ itemID: String) {
+        guard let token = hoverPopup.exit(itemID) else { return }
+        scheduleHoverClose(itemID, token: token)
+    }
+
+    private func scheduleHoverClose(_ itemID: String, token: Int) {
+        hoverCloseWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let pointer = NSEvent.mouseLocation
+                let onItem = self.hovered == itemID
+                let inPopup = self.popups[itemID]?.contains(screenPoint: pointer) == true
+                if self.hoverPopup.graceEnded(token, pointerOnItem: onItem, pointerInPopup: inPopup) {
+                    self.closePopup(itemID)
+                }
+            }
+        }
+        hoverCloseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + hoverCloseGrace, execute: work)
+    }
+
+    private func cancelHoverClose() {
+        hoverCloseWork?.cancel()
+        hoverCloseWork = nil
+        hoverPopup.cancelPendingClose()
     }
 
     /// Opens a popup and renders it, for diagnostics.
@@ -303,16 +421,24 @@ public final class BarController {
         popupDisplay[itemID] = displayID
 
         let popup = popups[itemID] ?? {
-            let created = PopupWindow(itemID: itemID, config: self.config)
+            let created = PopupWindow(itemID: itemID, config: self.config, shapes: self.measuring)
             created.onRowClick = { [weak self] item, row in
                 guard let action = row.action else { return }
                 self?.onPopupAction?(item, action)
             }
             created.onMouseExit = { [weak self] in
-                guard let self, let config = self.popupConfig,
+                guard let self else { return }
+                // Leaving a hover popup starts the same grace period as
+                // leaving its item.
+                self.hoverExited(itemID)
+                guard let config = self.popupConfig,
                       let spec = self.popupSpec(for: itemID, in: config) else { return }
                 guard spec.dismiss.contains(.mouseExit) else { return }
                 self.closePopup(itemID)
+            }
+            created.onMouseInside = { [weak self] in
+                guard let self, self.hoverPopup.item == itemID, self.hoverPopup.pendingClose != nil else { return }
+                self.cancelHoverClose()
             }
             popups[itemID] = created
             return created
@@ -359,6 +485,9 @@ public final class BarController {
     }
 
     private func closePopup(_ itemID: String) {
+        hoverPopup.closed(itemID)
+        if hoverPopup.item == nil { hoverCloseWork?.cancel(); hoverCloseWork = nil }
+        guard popups[itemID]?.isVisible == true else { return }
         popups[itemID]?.hide()
         removeDismissal()
     }
@@ -381,7 +510,12 @@ public final class BarController {
             }
         }
 
-        for case .timeout(let seconds) in spec.dismiss {
+        // Several timeouts can be listed; the earliest is the one that ends
+        // the popup. Scheduling each in turn kept only the last one's work
+        // item, so a later, longer timeout silently replaced a shorter one.
+        var seconds: Double?
+        for case .timeout(let value) in spec.dismiss { seconds = min(seconds ?? value, value) }
+        if let seconds {
             let work = DispatchWorkItem { [weak self] in
                 MainActor.assumeIsolated { self?.closePopup(itemID) }
             }
@@ -422,11 +556,14 @@ public final class BarController {
         hoverWork = nil
         hovered = nil
         hoveredDisplay = nil
+        cancelHoverClose()
+        hoverPopup = HoverPopupState()
         if let pointerMonitor { NSEvent.removeMonitor(pointerMonitor) }
         pointerMonitor = nil
         removeDismissal()
         for popup in popups.values { popup.close() }
         popups.removeAll()
+        popupDisplay.removeAll()
         for display in displays.values { display.close() }
         displays.removeAll()
     }
@@ -458,7 +595,8 @@ public final class BarController {
                 existing.update(screen: screen)
                 existing.reposition(config: config)
             } else {
-                let display = BarDisplay(screen: screen, config: config)
+                let display = BarDisplay(screen: screen, config: config,
+                                         shapes: measuring, images: images)
                 wire(display, id: id)
                 displays[id] = display
                 display.show()
@@ -471,7 +609,9 @@ public final class BarController {
         }
         for (itemID, displayID) in popupDisplay where displayID != 0 && !live.contains(displayID) {
             closePopup(itemID)
+            popupDisplay.removeValue(forKey: itemID)
         }
+        if displays.isEmpty { anyPanelInteractive = false }
     }
 
     private func wire(_ display: BarDisplay, id displayID: CGDirectDisplayID) {
@@ -518,6 +658,7 @@ public final class BarController {
     public func suspend() {
         isSuspended = true
         closeAllPopups()
+        cancelHoverClose()
     }
 
     /// Rebuilds everything from scratch.
@@ -528,11 +669,10 @@ public final class BarController {
     public func resume() {
         isSuspended = false
         measuring.invalidate()
+        // syncDisplays repositions every display it keeps; repeating that
+        // here sent each panel's frame and window settings twice per wake.
         syncDisplays()
-        for display in displays.values {
-            display.reposition(config: config)
-            display.show()
-        }
+        for display in displays.values { display.show() }
         redraw()
     }
 
@@ -595,6 +735,19 @@ public final class BarController {
             return display.lastLayout
         }
         return displays.values.first?.lastLayout
+    }
+}
+
+extension CGRect {
+    /// Whether a pointer location from `NSEvent.mouseLocation` is inside.
+    ///
+    /// Cocoa flips the window server's y, so the pointer on the topmost pixel
+    /// row of a screen reports `y == maxY`. `contains` is half-open and
+    /// misses that row, which for a bar flush with the top edge is the row the
+    /// pointer rests on when thrown against the edge. x is not flipped and
+    /// stays half-open, so side-by-side displays do not both claim the seam.
+    @_spi(Testing) public func containsPointer(_ point: CGPoint) -> Bool {
+        point.x >= minX && point.x < maxX && point.y >= minY && point.y <= maxY
     }
 }
 
