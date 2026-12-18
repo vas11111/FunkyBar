@@ -47,9 +47,66 @@ public enum FontResolver {
         return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
 
+    /// Forgets every resolved font, fallbacks included.
+    ///
+    /// A family that was missing at launch resolves to the monospaced
+    /// fallback, and that answer used to be kept for the life of the process:
+    /// installing the font and reloading the config changed nothing until a
+    /// restart. A reload calls this, so the next lookup asks again.
+    public static func invalidate() {
+        lock.lock()
+        cache.removeAll()
+        lock.unlock()
+    }
+
+    @_spi(Testing) public static var cachedCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return cache.count
+    }
+
     public static func isAvailable(_ spec: FontSpec) -> Bool {
         NSFontManager.shared.availableFontFamilies.contains(spec.family)
     }
+}
+
+/// Work counters for the render path, so a test can assert what one update
+/// costs instead of inferring it from timings.
+@_spi(Testing) public enum RenderCounters {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var _shapes = 0
+    nonisolated(unsafe) private static var _textInvalidations = 0
+    nonisolated(unsafe) private static var _textRedrawLayers = Set<ObjectIdentifier>()
+    nonisolated(unsafe) private static var _imageDecodes = 0
+    nonisolated(unsafe) private static var _imageAssigns = 0
+    /// Off in the daemon: the redraw set holds one entry per layer ever
+    /// invalidated, and popup rows are recreated on every open, so counting
+    /// unconditionally grew without bound. `reset()` turns counting on.
+    nonisolated(unsafe) private static var enabled = false
+
+    public static var shapes: Int { lock.withLock { _shapes } }
+    /// Text layers marked for redraw. Core Animation draws each once per
+    /// transaction however many times it was invalidated, so this is the
+    /// number of glyph rasterisations an update costs.
+    public static var textRedraws: Int { lock.withLock { _textRedrawLayers.count } }
+    /// Raw `setNeedsDisplay` calls on text layers, including repeats.
+    public static var textInvalidations: Int { lock.withLock { _textInvalidations } }
+    public static var imageDecodes: Int { lock.withLock { _imageDecodes } }
+    public static var imageAssigns: Int { lock.withLock { _imageAssigns } }
+
+    public static func reset() {
+        lock.withLock { enabled = true; _shapes = 0; _textInvalidations = 0; _textRedrawLayers.removeAll(); _imageDecodes = 0; _imageAssigns = 0 }
+    }
+    static func countShape() { lock.withLock { if enabled { _shapes += 1 } } }
+    static func countTextRedraw(_ layer: CALayer) {
+        lock.withLock {
+            guard enabled else { return }
+            _textInvalidations += 1
+            _textRedrawLayers.insert(ObjectIdentifier(layer))
+        }
+    }
+    static func countImageDecode() { lock.withLock { if enabled { _imageDecodes += 1 } } }
+    static func countImageAssign() { lock.withLock { if enabled { _imageAssigns += 1 } } }
 }
 
 /// A shaped line plus the metrics needed to place it.
@@ -97,6 +154,7 @@ public struct CoreTextShaper: Sendable {
 
     public func shape(_ text: String, font spec: FontSpec) -> ShapedText? {
         guard !text.isEmpty else { return nil }
+        RenderCounters.countShape()
 
         let font = FontResolver.font(for: spec)
         let attributed = NSAttributedString(string: text, attributes: [.font: font])
@@ -144,21 +202,95 @@ public struct CoreTextMeasurer: TextMeasuring {
     }
 }
 
+/// Shapes each (text, font) once and hands the same `ShapedText` to every
+/// consumer: layout measurement, every display's layer tree, and popups.
+///
+/// The bar used to measure through `CachingTextMeasurer`, which keeps only a
+/// size, and then each display's tree shaped the same string again with its
+/// own shaper, so a changed clock string cost one CoreText pass per display
+/// plus one for layout. Conforming to `TextMeasuring` lets this stand in for
+/// the measurer without changing the protocol: sizes come from the cached
+/// shape, so measurement and drawing cannot disagree either.
+///
+/// Main-thread only in practice, but locked so the `Sendable` conformance
+/// that `TextMeasuring` requires is honest.
+public final class ShapedTextCache: TextMeasuring, @unchecked Sendable {
+    private struct Key: Hashable {
+        let text: String
+        let font: FontSpec
+    }
+
+    private let shaper = CoreTextShaper()
+    private let lock = NSLock()
+    // `ShapedText?` so that an empty string is cached as "nothing to draw"
+    // rather than re-asked every time.
+    private var cache: [Key: ShapedText?] = [:]
+    private let limit: Int
+
+    public init(limit: Int = 2048) {
+        self.limit = limit
+    }
+
+    public func shaped(_ text: String, font: FontSpec) -> ShapedText? {
+        let key = Key(text: text, font: font)
+        lock.lock()
+        if let hit = cache[key] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+
+        let shaped = shaper.shape(text, font: font)
+
+        lock.lock()
+        // Same crude eviction as the core measurer: content churns slowly, so
+        // a full clear on overflow beats tracking recency. Layers keep the
+        // ShapedText they were given, so an eviction never blanks anything.
+        if cache.count >= limit { cache.removeAll(keepingCapacity: true) }
+        cache[key] = .some(shaped)
+        lock.unlock()
+        return shaped
+    }
+
+    public func size(of text: String, font: FontSpec) -> CGSize {
+        guard let shaped = shaped(text, font: font) else { return .zero }
+        return CGSize(width: shaped.width, height: shaped.height)
+    }
+
+    public func invalidate() {
+        lock.lock()
+        cache.removeAll()
+        lock.unlock()
+    }
+
+    public var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return cache.count
+    }
+}
+
 /// Draws one shaped line, with the baseline placed explicitly.
 ///
 /// A `CATextLayer` would be less code but aligns to the top of its bounds and
 /// applies its own rounding, which shows up as a 1pt vertical wobble between
 /// items of different font sizes. Owning the baseline avoids that.
 final class TextLayer: CALayer {
+    // Every setter compares before invalidating. Callers assign all three on
+    // each update, and an unconditional setNeedsDisplay re-rasterised every
+    // popup row once a second under a seconds clock even though nothing in
+    // it had changed. `shaped` compares the CTLine by identity: the shared
+    // ShapedTextCache hands back the same line for the same text and font,
+    // and a different line is worth redrawing even if it would look alike.
     var shaped: ShapedText? {
-        didSet { setNeedsDisplay() }
+        didSet { if oldValue?.line !== shaped?.line { setNeedsDisplay() } }
     }
     var color: CGColor = NSColor.white.cgColor {
-        didSet { setNeedsDisplay() }
+        didSet { if oldValue != color { setNeedsDisplay() } }
     }
     /// Pen origin in layer coordinates.
     var penPoint: CGPoint = .zero {
-        didSet { setNeedsDisplay() }
+        didSet { if oldValue != penPoint { setNeedsDisplay() } }
     }
     /// Mirrors sketchybar's `CGContextSetAllowsFontSmoothing`, off by default.
     var allowsFontSmoothing = false {
@@ -184,6 +316,11 @@ final class TextLayer: CALayer {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func setNeedsDisplay() {
+        RenderCounters.countTextRedraw(self)
+        super.setNeedsDisplay()
+    }
 
     override func draw(in ctx: CGContext) {
         guard let shaped else { return }

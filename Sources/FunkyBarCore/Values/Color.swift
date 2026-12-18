@@ -61,46 +61,41 @@ public struct Color: Equatable, Hashable, Sendable {
             return .failure(.missingPrefix)
         }
 
-        guard digits.allSatisfy(\.isHexDigit) else {
-            return .failure(.badDigits)
+        // ASCII only. Character.isHexDigit also accepts fullwidth digits,
+        // which UInt8(_:radix:) then rejects; the nil became 0, so
+        // "#\u{FF46}\u{FF46}..." parsed as opaque black.
+        var nibbles: [Double] = []
+        for scalar in digits.unicodeScalars {
+            let v = scalar.value
+            switch v {
+            case 0x30 ... 0x39: nibbles.append(Double(v - 0x30))
+            case 0x41 ... 0x46: nibbles.append(Double(v - 0x41 + 10))
+            case 0x61 ... 0x66: nibbles.append(Double(v - 0x61 + 10))
+            default: return .failure(.badDigits)
+            }
         }
 
-        func channel(_ slice: Substring) -> Double {
-            Double(UInt8(slice, radix: 16) ?? 0) / 255.0
+        func channel(_ index: Int) -> Double {
+            (nibbles[index] * 16 + nibbles[index + 1]) / 255.0
         }
 
-        let chars = Array(digits)
-        switch chars.count {
+        switch nibbles.count {
         case 3:
             // #rgb expands each nibble: f -> ff
-            let expanded = digits.flatMap { [$0, $0] }
-            let s = String(expanded)
-            let i = s.startIndex
             return .success(Color(
-                red: channel(s[i ..< s.index(i, offsetBy: 2)]),
-                green: channel(s[s.index(i, offsetBy: 2) ..< s.index(i, offsetBy: 4)]),
-                blue: channel(s[s.index(i, offsetBy: 4) ..< s.index(i, offsetBy: 6)])
+                red: nibbles[0] * 17 / 255.0,
+                green: nibbles[1] * 17 / 255.0,
+                blue: nibbles[2] * 17 / 255.0
             ))
 
         case 6:
-            let i = digits.startIndex
-            return .success(Color(
-                red: channel(digits[i ..< digits.index(i, offsetBy: 2)]),
-                green: channel(digits[digits.index(i, offsetBy: 2) ..< digits.index(i, offsetBy: 4)]),
-                blue: channel(digits[digits.index(i, offsetBy: 4) ..< digits.index(i, offsetBy: 6)])
-            ))
+            return .success(Color(red: channel(0), green: channel(2), blue: channel(4)))
 
         case 8:
-            let i = digits.startIndex
-            return .success(Color(
-                red: channel(digits[digits.index(i, offsetBy: 2) ..< digits.index(i, offsetBy: 4)]),
-                green: channel(digits[digits.index(i, offsetBy: 4) ..< digits.index(i, offsetBy: 6)]),
-                blue: channel(digits[digits.index(i, offsetBy: 6) ..< digits.index(i, offsetBy: 8)]),
-                alpha: channel(digits[i ..< digits.index(i, offsetBy: 2)])
-            ))
+            return .success(Color(red: channel(2), green: channel(4), blue: channel(6), alpha: channel(0)))
 
         default:
-            return .failure(.badLength(chars.count))
+            return .failure(.badLength(nibbles.count))
         }
     }
 

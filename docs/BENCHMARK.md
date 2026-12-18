@@ -90,7 +90,10 @@ timers:    4 on a 5.0s shared tick
 ```
 
 Four interval providers share one `DispatchSourceTimer` at the GCD of their
-intervals, with 20% leeway. Upstream would run four independent timers plus its
+intervals, with 20% leeway. (Since measured: the wheel now arms one-shot for
+the earliest due entry, with leeway of 10% of the fastest due interval capped
+at 1s, and the status line reads `fastest interval`. The numbers on this page
+were taken before that change and have not been re-measured.) Upstream would run four independent timers plus its
 own 1 Hz bar-manager clock.
 
 ## Where the remaining 0.117% goes

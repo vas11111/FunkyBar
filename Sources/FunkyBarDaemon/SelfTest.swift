@@ -1,5 +1,7 @@
 import AppKit
 import Foundation
+import FunkyBarCore
+import FunkyBarRender
 
 /// Verifies the bar is genuinely on screen, without needing a screenshot.
 ///
@@ -72,15 +74,21 @@ enum SelfTest {
             panels.allSatisfy { !$0.isOpaque },
             "the bar is transparent; items draw their own pills"
         )
+        // Expectations come from the config. Hard-coding "joins all spaces"
+        // and "above normal" failed every valid config with sticky = false or
+        // topmost = "off", which then could not be self-tested at all.
+        let bar = runtime.barConfig
+        let behavior = BarPanel.collectionBehavior(for: bar)
+        let level = BarPanel.level(for: bar.topmost)
         check(
-            "every window joins all spaces",
-            panels.allSatisfy { $0.collectionBehavior.contains(.canJoinAllSpaces) },
-            "canJoinAllSpaces"
+            "every window has the configured space behaviour",
+            panels.allSatisfy { $0.collectionBehavior == behavior },
+            "sticky=\(bar.sticky) fullscreen=\(bar.showInFullscreen) behavior=\(behavior.rawValue)"
         )
         check(
-            "every window is above normal",
-            panels.allSatisfy { $0.level.rawValue > NSWindow.Level.normal.rawValue },
-            "level > normal"
+            "every window sits at the configured level",
+            panels.allSatisfy { $0.level == level },
+            "topmost=\(bar.topmost) level=\(level.rawValue)"
         )
 
         // The window server's view, which is the one that actually matters.

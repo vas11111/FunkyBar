@@ -12,26 +12,66 @@ import Foundation
 /// window manager does not permanently deafen the bar.
 public final class StreamingProcess: @unchecked Sendable {
 
+    /// How a dead stream is restarted.
+    ///
+    /// Backoff resets only after a child has stayed up for `healthyUptime`.
+    /// Resetting on output instead let a source that prints one line and
+    /// exits restart every half second forever, which is about 170,000 spawns
+    /// a day: the exact cost this rewrite exists to remove.
+    public struct RestartPolicy: Sendable {
+        public var initialDelay: Double
+        public var maximumDelay: Double
+        public var healthyUptime: Double
+
+        public init(initialDelay: Double = 0.5, maximumDelay: Double = 300, healthyUptime: Double = 10) {
+            // A zero delay doubles to zero: a tight respawn loop.
+            self.initialDelay = max(0.01, initialDelay)
+            self.maximumDelay = max(self.initialDelay, maximumDelay)
+            self.healthyUptime = max(0, healthyUptime)
+        }
+    }
+
     private let executable: String
     private let arguments: [String]
+    private let policy: RestartPolicy
     private let onLine: @MainActor (String) -> Void
     private let queue = DispatchQueue(label: "funkybar.stream", qos: .utility)
 
     private let lock = NSLock()
+    /// The current generation's child, for `isRunning`.
     private var pid: pid_t = 0
+    /// Every child spawned and not yet reaped, from any generation. Only these
+    /// are ever signalled, always under `lock`, and a reader removes its child
+    /// under `lock` before `waitpid` frees the pid. So no signal, however
+    /// delayed, can reach a pid the kernel has handed to someone else.
+    private var unreaped = Set<pid_t>()
     private var stopped = true
-    private var restartDelay: Double = 0.5
+    /// Bumped by `start()` and `stop()`. A reader or a pending restart from an
+    /// earlier generation must not spawn into, or deliver lines to, the
+    /// current one.
+    private var generation: UInt64 = 0
+    private var restartDelay: Double
+    /// Bumped whenever a scheduled restart is armed or superseded; a delayed
+    /// restart spawns only if its ticket is still the latest.
+    private var restartTicket: UInt64 = 0
+    private var restartPending = false
     private let pendingLines = DispatchSemaphore(value: 128)
 
-    public init(command: String, onLine: @escaping @MainActor (String) -> Void) {
+    public init(command: String, restart: RestartPolicy = RestartPolicy(),
+                onLine: @escaping @MainActor (String) -> Void) {
         self.executable = "/bin/sh"
         self.arguments = ["-c", "exec \(command)"]
+        self.policy = restart
+        self.restartDelay = restart.initialDelay
         self.onLine = onLine
     }
 
-    public init(executable: String, arguments: [String], onLine: @escaping @MainActor (String) -> Void) {
+    public init(executable: String, arguments: [String], restart: RestartPolicy = RestartPolicy(),
+                onLine: @escaping @MainActor (String) -> Void) {
         self.executable = executable
         self.arguments = arguments
+        self.policy = restart
+        self.restartDelay = restart.initialDelay
         self.onLine = onLine
     }
 
@@ -46,31 +86,39 @@ public final class StreamingProcess: @unchecked Sendable {
         lock.lock()
         guard stopped else { lock.unlock(); return }
         stopped = false
+        generation &+= 1
+        let current = generation
+        restartDelay = policy.initialDelay
+        restartPending = false
         lock.unlock()
-        spawn()
+        spawn(current)
     }
 
     public func stop() {
         lock.lock()
         stopped = true
-        let child = pid
+        generation &+= 1
+        restartPending = false
+        let children = Array(unreaped)
+        // Signal only, and under the lock (see `unreaped`). The read loop owns
+        // the descriptor and closes it once the kill drops the write end and
+        // `read` returns EOF. Closing it here as well would be a double close,
+        // and fd numbers get reused, so the second close can land on an
+        // unrelated live descriptor.
+        for child in children { terminate(child) }
         lock.unlock()
 
-        // Signal only. The read loop owns the descriptor and closes it once
-        // the kill drops the write end and `read` returns EOF. Closing it here
-        // as well would be a double close, and fd numbers get reused, so the
-        // second close can land on an unrelated live descriptor.
-        terminate(child)
         // An uncooperative source must not retain a read thread or survive a
-        // reload. The read loop clears pid after reaping, preventing a delayed
-        // signal from hitting a reused pid.
+        // reload. Keyed on `unreaped`, not on `stopped`, so a `start()` that
+        // follows at once cannot spare the old child.
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) { [weak self] in
             guard let self else { return }
             self.lock.lock()
             defer { self.lock.unlock() }
-            guard self.stopped, self.pid == child, child > 0 else { return }
-            kill(-child, SIGKILL)
-            kill(child, SIGKILL)
+            for child in children where self.unreaped.contains(child) {
+                kill(-child, SIGKILL)
+                kill(child, SIGKILL)
+            }
         }
     }
 
@@ -90,18 +138,23 @@ public final class StreamingProcess: @unchecked Sendable {
         return pid > 0 && !stopped
     }
 
-    private func spawn() {
+    /// True while `generation` is the live one. Call with `lock` held.
+    private func isCurrent(_ generation: UInt64) -> Bool {
+        !stopped && self.generation == generation
+    }
+
+    private func spawn(_ generation: UInt64) {
         guard !executable.isEmpty,
               ([executable] + arguments).allSatisfy({ !$0.utf8.contains(0) }) else { return }
         var fds: [Int32] = [0, 0]
-        guard pipe(&fds) == 0 else { return scheduleRestart() }
+        guard pipe(&fds) == 0 else { return scheduleRestart(generation, ranFor: 0) }
 
         var attributes: posix_spawnattr_t?
         posix_spawnattr_init(&attributes)
         defer { posix_spawnattr_destroy(&attributes) }
-        // Same session rule as ProcessRunner: a child in session 0 breaks
-        // waitpid for anything it spawns (#807).
-        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
+        // Same session and signal rules as ProcessRunner: a child in session
+        // 0 breaks waitpid for anything it spawns (#807).
+        configureChildAttributes(&attributes)
 
         var actions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&actions)
@@ -123,43 +176,56 @@ public final class StreamingProcess: @unchecked Sendable {
 
         guard status == 0 else {
             close(fds[0])
-            return scheduleRestart()
+            return scheduleRestart(generation, ranFor: 0)
         }
+        let started = ProcessInfo.processInfo.systemUptime
 
         lock.lock()
-        let shouldStop = stopped
-        if !shouldStop { pid = child }
+        let current = isCurrent(generation)
+        if current {
+            pid = child
+            unreaped.insert(child)
+        }
         lock.unlock()
 
-        if shouldStop {
-            // Told to stop mid-spawn. Reap here, or it becomes a zombie that
-            // is never waited on and the pid is held for the process lifetime.
-            terminate(child)
+        if !current {
+            // Told to stop mid-spawn. Nobody else knows this pid, so it is safe
+            // to signal outside the lock. Reap here, or it becomes a zombie
+            // that is never waited on and the pid is held for the process
+            // lifetime.
             kill(-child, SIGKILL)
             kill(child, SIGKILL)
             close(fds[0])
             var ignored: Int32 = 0
-            waitpid(child, &ignored, 0)
+            while waitpid(child, &ignored, 0) < 0, errno == EINTR {}
             return
         }
 
         let readFD = fds[0]
         let childPID = child
         queue.async { [self] in
-            self.readLines(from: readFD)
+            self.readLines(from: readFD, generation: generation)
+
+            // Wait without reaping, forget the pid, then reap. Reaping first
+            // left a window where stop()'s delayed SIGKILL still saw the pid
+            // as ours after the kernel was free to reuse it.
+            var info = siginfo_t()
+            while waitid(P_PID, id_t(childPID), &info, WEXITED | WNOWAIT) < 0, errno == EINTR {}
+            let ranFor = ProcessInfo.processInfo.systemUptime - started
+
+            self.lock.lock()
+            self.unreaped.remove(childPID)
+            if self.pid == childPID { self.pid = 0 }
+            self.lock.unlock()
 
             var exitStatus: Int32 = 0
             while waitpid(childPID, &exitStatus, 0) < 0, errno == EINTR {}
 
-            self.lock.lock()
-            if self.pid == childPID { self.pid = 0 }
-            self.lock.unlock()
-
-            self.scheduleRestart()
+            self.scheduleRestart(generation, ranFor: ranFor)
         }
     }
 
-    private func readLines(from fd: Int32) {
+    private func readLines(from fd: Int32, generation: UInt64) {
         defer { close(fd) }
         var pending = Data()
         var discardingLongLine = false
@@ -184,28 +250,23 @@ public final class StreamingProcess: @unchecked Sendable {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !line.isEmpty else { continue }
 
-                // A live stream means the source is healthy; reset backoff.
-                lock.lock()
-                restartDelay = 0.5
-                lock.unlock()
-
                 // Apply backpressure if the main thread cannot consume a
                 // noisy source. Queueing unlimited callbacks defeats the line
                 // size cap just as effectively as one unlimited line.
                 while pendingLines.wait(timeout: .now() + 0.1) != .success {
                     lock.lock()
-                    let halted = stopped
+                    let live = isCurrent(generation)
                     lock.unlock()
-                    if halted { return }
+                    if !live { return }
                 }
                 let gate = pendingLines
                 DispatchQueue.main.async { [weak self] in
                     defer { gate.signal() }
                     guard let self else { return }
                     self.lock.lock()
-                    let active = !self.stopped
+                    let live = self.isCurrent(generation)
                     self.lock.unlock()
-                    guard active else { return }
+                    guard live else { return }
                     MainActor.assumeIsolated { self.onLine(line) }
                 }
             }
@@ -216,22 +277,50 @@ public final class StreamingProcess: @unchecked Sendable {
         }
     }
 
-    private func scheduleRestart() {
+    private func scheduleRestart(_ generation: UInt64, ranFor uptime: Double) {
         lock.lock()
-        let shouldStop = stopped
+        guard isCurrent(generation) else { lock.unlock(); return }
+        if uptime >= policy.healthyUptime { restartDelay = policy.initialDelay }
         let delay = restartDelay
-        restartDelay = min(restartDelay * 2, 30)
+        restartDelay = min(restartDelay * 2, policy.maximumDelay)
+        restartTicket &+= 1
+        let ticket = restartTicket
+        restartPending = true
         lock.unlock()
 
-        guard !shouldStop else { return }
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let halted = self.stopped
+            let live = self.isCurrent(generation) && self.restartPending && self.restartTicket == ticket
+            if live { self.restartPending = false }
             self.lock.unlock()
-            guard !halted else { return }
-            self.spawn()
+            guard live else { return }
+            self.spawn(generation)
         }
+    }
+
+    /// Restarts at once if the stream is down and waiting out a backoff.
+    ///
+    /// For a caller that has just seen the source answer some other way, such
+    /// as a successful poll. The backoff starts over, since the evidence is
+    /// that the source is back. Returns whether a restart happened.
+    @discardableResult
+    public func restartIfWaiting() -> Bool {
+        lock.lock()
+        guard !stopped, restartPending else { lock.unlock(); return false }
+        restartPending = false
+        restartTicket &+= 1
+        restartDelay = policy.initialDelay
+        let current = generation
+        lock.unlock()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let live = self.isCurrent(current)
+            self.lock.unlock()
+            if live { self.spawn(current) }
+        }
+        return true
     }
 }
 
@@ -242,6 +331,11 @@ public final class StreamingProcess: @unchecked Sendable {
 /// the inode on every write, so a watch bound to the file itself dies after
 /// the first change and any recovery races the gap where the file does not
 /// exist. A directory watch has no such gap.
+///
+/// The directory watch also wakes for unrelated entries in that directory, so
+/// a wake costs one `stat` per watched path and a comparison. Descriptors and
+/// dispatch sources are replaced only when what should be watched has moved:
+/// a new inode, a path appearing or vanishing, or a symlink retargeted.
 public final class FileWatcher: @unchecked Sendable {
     private let path: String
     private let onChange: @MainActor () -> Void
@@ -249,11 +343,12 @@ public final class FileWatcher: @unchecked Sendable {
 
     // Confined to queue, including start/stop. Generation checks also suppress
     // deliveries that were already queued on main when the watcher stopped.
-    private var sources: [DispatchSourceFileSystemObject] = []
+    private var sources: [Watch: DispatchSourceFileSystemObject] = [:]
     private var running = false
     private var generation = UUID()
     private var pending: DispatchWorkItem?
     private var stamp: Stamp?
+    private var arms = 0
 
     private struct Stamp: Equatable {
         let resolved: String
@@ -266,19 +361,38 @@ public final class FileWatcher: @unchecked Sendable {
         let changedNanos: Int
     }
 
+    /// One vnode to hold open, identified so a replaced inode at the same
+    /// path counts as different.
+    private struct Watch: Hashable {
+        let path: String
+        let device: Int32
+        let inode: UInt64
+        let isDirectory: Bool
+    }
+
     public init(path: String, onChange: @escaping @MainActor () -> Void) {
         self.path = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).path
         self.onChange = onChange
     }
+
+    /// How many times the watch set has been opened or replaced. Diagnostics
+    /// and tests: an event that changed nothing must not move it.
+    public var armCount: Int { queue.sync { arms } }
+
+    /// Whether any vnode is held open, so a change can be reported at all.
+    /// False only when every candidate failed to open, such as a directory
+    /// without read permission.
+    public var isArmed: Bool { queue.sync { running && !sources.isEmpty } }
 
     public func start() {
         queue.sync {
             guard !running else { return }
             running = true
             generation = UUID()
-            stamp = currentStamp()
-            watchPaths()
-            if currentStamp() != stamp { scheduleChange() }
+            let resolved = resolvedPath()
+            stamp = currentStamp(resolved: resolved)
+            rearm(to: desiredWatches(resolved: resolved))
+            if currentStamp(resolved: resolvedPath()) != stamp { scheduleChange() }
         }
     }
 
@@ -288,18 +402,21 @@ public final class FileWatcher: @unchecked Sendable {
             generation = UUID()
             pending?.cancel()
             pending = nil
-            for source in sources { source.cancel() }
+            for source in sources.values { source.cancel() }
             sources.removeAll()
         }
     }
 
     deinit {
         pending?.cancel()
-        for source in sources { source.cancel() }
+        for source in sources.values { source.cancel() }
     }
 
-    private func currentStamp() -> Stamp {
-        let resolved = (path as NSString).resolvingSymlinksInPath
+    private func resolvedPath() -> String {
+        (path as NSString).resolvingSymlinksInPath
+    }
+
+    private func currentStamp(resolved: String) -> Stamp {
         var info = stat()
         let exists = stat(path, &info) == 0
         return Stamp(resolved: resolved, exists: exists, inode: UInt64(info.st_ino),
@@ -309,48 +426,67 @@ public final class FileWatcher: @unchecked Sendable {
                      changedNanos: info.st_ctimespec.tv_nsec)
     }
 
-    private func watchPaths() {
-        for source in sources { source.cancel() }
-        sources.removeAll()
-        guard running else { return }
-
-        // Watch both the symlink's directory and its target's directory. If a
-        // directory does not exist yet, watch its nearest existing ancestor so
-        // creating the missing directories restores the watch automatically.
-        var directories = Set<String>()
-        for file in [path, (path as NSString).resolvingSymlinksInPath] {
+    /// The vnodes that should be held open right now.
+    ///
+    /// Both the symlink's directory and its target's directory. If a directory
+    /// does not exist yet, its nearest existing ancestor, so creating the
+    /// missing directories restores the watch automatically.
+    ///
+    /// Directory events cover replacement, but do not report writes to an
+    /// existing file's contents, so the live file is watched as well for
+    /// writers such as `echo value > state` and editors that save in place.
+    private func desiredWatches(resolved: String) -> Set<Watch> {
+        var watches = Set<Watch>()
+        let files = path == resolved ? [path] : [path, resolved]
+        for file in files {
             var directory = (file as NSString).deletingLastPathComponent
-            var isDirectory: ObjCBool = false
-            while !FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory)
-                    || !isDirectory.boolValue {
+            while true {
+                var info = stat()
+                if stat(directory, &info) == 0, info.st_mode & S_IFMT == S_IFDIR {
+                    watches.insert(Watch(path: directory, device: info.st_dev,
+                                         inode: UInt64(info.st_ino), isDirectory: true))
+                    break
+                }
                 let parent = (directory as NSString).deletingLastPathComponent
                 guard parent != directory, !parent.isEmpty else { break }
                 directory = parent
             }
-            directories.insert(directory)
-        }
-
-        // Directory events cover replacement, but do not report writes to an
-        // existing file's contents. Watch the live file as well for writers
-        // such as `echo value > state` and editors that save in place.
-        var paths = directories
-        for file in [path, (path as NSString).resolvingSymlinksInPath] {
             var info = stat()
-            if stat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG { paths.insert(file) }
+            if stat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG {
+                watches.insert(Watch(path: file, device: info.st_dev,
+                                     inode: UInt64(info.st_ino), isDirectory: false))
+            }
         }
-        for watchedPath in paths {
-            let descriptor = open(watchedPath, O_EVTONLY)
+        return watches
+    }
+
+    /// Replaces only the watches that differ. Returns whether anything did.
+    @discardableResult
+    private func rearm(to desired: Set<Watch>) -> Bool {
+        guard running else { return false }
+        let current = Set(sources.keys)
+        guard desired != current else { return false }
+        arms += 1
+        for stale in current.subtracting(desired) {
+            sources.removeValue(forKey: stale)?.cancel()
+        }
+        for watch in desired.subtracting(current) {
+            let descriptor = open(watch.path, O_EVTONLY)
             guard descriptor >= 0 else { continue }
+            // Content-only events on a directory are its entries' business;
+            // the file itself is watched for those.
+            let mask: DispatchSource.FileSystemEvent = watch.isDirectory
+                ? [.write, .link, .rename, .delete, .revoke]
+                : [.write, .extend, .link, .rename, .delete, .revoke, .attrib]
             let source = DispatchSource.makeFileSystemObjectSource(
-                fileDescriptor: descriptor,
-                eventMask: [.write, .extend, .link, .rename, .delete, .revoke, .attrib],
-                queue: queue
+                fileDescriptor: descriptor, eventMask: mask, queue: queue
             )
             source.setEventHandler { [weak self] in self?.scheduleChange() }
             source.setCancelHandler { close(descriptor) }
             source.activate()
-            sources.append(source)
+            sources[watch] = source
         }
+        return true
     }
 
     private func scheduleChange() {
@@ -359,11 +495,16 @@ public final class FileWatcher: @unchecked Sendable {
         let generation = generation
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.running, self.generation == generation else { return }
-            let newStamp = self.currentStamp()
+            let resolved = self.resolvedPath()
+            let newStamp = self.currentStamp(resolved: resolved)
             let changed = newStamp != self.stamp
             self.stamp = newStamp
-            self.watchPaths()
-            if self.currentStamp() != newStamp { self.scheduleChange() }
+            // Something may move between the stat and the re-arm; look once
+            // more, but only when the re-arm opened anything.
+            if self.rearm(to: self.desiredWatches(resolved: resolved)),
+               self.currentStamp(resolved: self.resolvedPath()) != newStamp {
+                self.scheduleChange()
+            }
             guard changed else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }

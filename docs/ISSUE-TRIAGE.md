@@ -44,7 +44,7 @@ Dispositions:
 | --- | --- | --- |
 | 830 | macOS 27 beta regression in workspace badge / `lsappinfo` | No `lsappinfo` shell-out. `NSWorkspace` + accessibility observers. |
 | 807 | `vfork()` without `setsid()` breaks child `waitpid()` | `posix_spawn` with `POSIX_SPAWN_SETSID` and `POSIX_SPAWN_CLOEXEC_DEFAULT`. |
-| 784 | `max_chars` breaks CJK | Truncation operates on grapheme clusters via `CTLineCreateTruncatedLine`, never bytes. |
+| 784 | `max_chars` breaks CJK | Keeps the first N grapheme clusters, never bytes, with no ellipsis, as sketchybar does. |
 | 783 | Items do not update on wake | Explicit `didWake` handler performs one forced relayout and full redraw. |
 | 779 | Cannot set `margin` to 0 | Typed `Int` schema. `0` is a valid value, not a sentinel for "unset". |
 | 761 | Conflicts with Raycast | Window level and `collectionBehavior` are configurable per bar; `funkybar doctor` reports the effective level. |

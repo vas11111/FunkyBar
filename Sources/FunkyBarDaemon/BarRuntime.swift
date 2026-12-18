@@ -35,7 +35,7 @@ final class BarRuntime {
         controller.onEvent = { [weak self] event in self?.handle(event) }
         controller.onPopupAction = { [weak self] itemID, action in
             guard let self, let item = self.config.item(withID: itemID) else { return }
-            let providerID = item.repeatValue.map { String(item.id.dropLast($0.count + 1)) } ?? item.id
+            let providerID = item.templateID
             let generation = self.generation
             self.providers[providerID]?.handle(command: action)
             // The popup should reflect the result of what was just clicked, so
@@ -44,8 +44,10 @@ final class BarRuntime {
                 MainActor.assumeIsolated {
                     guard let self, self.isRunning, self.generation == generation,
                           let provider = self.providers[providerID],
-                          let update = provider.refresh() else { return }
-                    self.ingest(update)
+                          let update = provider.refresh(),
+                          // ingest already pushed any new rows to the popup;
+                          // an unchanged snapshot needs no layout pass.
+                          self.ingest(update) else { return }
                     self.rebuild()
                 }
             }
@@ -80,16 +82,19 @@ final class BarRuntime {
 
         let source = try ConfigFile.read(path)
         let table: TOMLTable
+        var parserWarnings: [ConfigDiagnostic] = []
         do {
-            table = try TOMLParser.parse(source)
-        } catch let diagnostics as ConfigDiagnostics {
+            table = try TOMLParser.parse(source, warnings: &parserWarnings)
+        } catch let error as ConfigDiagnostics {
+            // Warnings found before the error are still worth seeing.
+            let diagnostics = ConfigDiagnostics(parserWarnings + error.items)
             FileHandle.standardError.write(
                 Data(diagnostics.render(path: path, source: source).utf8)
             )
             throw diagnostics
         }
 
-        let outcome = ConfigDecoder.decode(table)
+        let outcome = ConfigDecoder.decode(table, parserWarnings: parserWarnings)
         if !outcome.diagnostics.isEmpty {
             FileHandle.standardError.write(
                 Data(outcome.diagnostics.render(path: path, source: source).utf8)
@@ -101,9 +106,11 @@ final class BarRuntime {
 
         config = outcome.config
         controller.resetContent()
-        controller.apply(config: config.bar)
         rebuildProviders()
-        rebuild()
+        // Config and nodes together, after the providers' first refresh has
+        // filled the inputs: one layout pass, so unchanged items keep their
+        // layers and the bar never shows a frame without its items.
+        controller.apply(config: config.bar, nodes: ConfigResolver.resolve(config, inputs: inputs))
         return outcome.diagnostics
     }
 
@@ -139,9 +146,7 @@ final class BarRuntime {
         for item in config.allItems {
             guard let binding = item.provider else { continue }
             // A repeated item shares one provider keyed by the template id.
-            let templateID = item.repeatValue.map {
-                String(item.id.dropLast($0.count + 1))
-            } ?? item.id
+            let templateID = item.templateID
             guard providers[templateID] == nil else { continue }
 
             let context = ProviderContext(
@@ -244,14 +249,21 @@ final class BarRuntime {
         if Self.traceEvents {
             FileHandle.standardError.write(Data("event: \(event.itemID) \(event.kind)\n".utf8))
         }
-        // A popup with trigger = "hover" opens on enter. Without this the
-        // option decoded fine and then did nothing.
-        if case .hoverEnter = event.kind {
+        // A popup with trigger = "hover" opens on enter and closes a moment
+        // after the pointer leaves both the item and the popup. The controller
+        // decides the close; it ignores exits from items without one.
+        switch event.kind {
+        case .hoverEnter:
             if let item = config.item(withID: event.itemID),
                item.popup?.trigger == .hover {
-                controller.togglePopup(for: event.itemID, config: config, on: event.displayID)
+                controller.hoverEntered(event.itemID, config: config, on: event.displayID)
             }
             return
+        case .hoverExit:
+            controller.hoverExited(event.itemID)
+            return
+        case .click, .scroll:
+            break
         }
 
         guard case .click(let button) = event.kind else { return }
@@ -275,7 +287,7 @@ final class BarRuntime {
 
         switch action {
         case .shell(let command):
-            ProcessRunner(timeout: 10).run(command) { _ in }
+            ProcessRunner(timeout: 10).run(command, completion: Self.reportFailure(of: "on_click"))
 
         case .workspace(let template):
             let values = ConfigResolver.values(for: item, inputs: inputs)
@@ -284,7 +296,11 @@ final class BarRuntime {
             let binary: String
             if case .string(let custom)? = item.provider?.options["binary"]?.value { binary = custom }
             else { binary = "aerospace" }
-            ProcessRunner(timeout: 3).run(executable: binary, arguments: ["workspace", "--", workspace]) { _ in }
+            ProcessRunner(timeout: 3).run(
+                executable: binary,
+                arguments: ["workspace", "--", workspace],
+                completion: Self.reportFailure(of: "workspace switch")
+            )
 
         case .provider(let name, let command):
             providers[name]?.handle(command: command)
@@ -341,6 +357,9 @@ final class BarRuntime {
     // MARK: - Introspection
 
     var displayCount: Int { controller.displayCount }
+
+    /// The bar config in force, for the self-test's expectations.
+    var barConfig: BarConfig { config.bar }
 
     @discardableResult
     func capture(to path: String) -> Bool { controller.capture(to: path) }
@@ -479,12 +498,37 @@ final class BarRuntime {
         return lines.joined(separator: "\n")
     }
 
+    /// A click's command runs detached from any item, so a failure has no
+    /// label to show it on. Without this a mistyped `on_click` or a missing
+    /// `aerospace` binary does nothing and says nothing.
+    private nonisolated static func reportFailure(
+        of what: String
+    ) -> @Sendable (Swift.Result<ProcessRunner.Result, ProcessRunner.Failure>) -> Void {
+        { outcome in
+            let message: String
+            switch outcome {
+            case .success(let result) where result.timedOut:
+                message = "\(what) timed out"
+            case .success(let result) where result.status != 0:
+                let detail = result.standardError.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200)
+                message = "\(what) exited \(result.status)" + (detail.isEmpty ? "" : ": \(detail)")
+            case .success:
+                return
+            case .failure(.busy):
+                message = "\(what) dropped: the bar is already running too many commands"
+            case .failure(.spawnFailed(let code)):
+                message = "\(what) failed to start: \(String(cString: strerror(code)))"
+            }
+            FileHandle.standardError.write(Data("funkybar: \(message)\n".utf8))
+        }
+    }
+
     var status: String {
         """
         displays:  \(controller.displayCount)
         items:     \(config.allItems.count)
         providers: \(providers.count) (\(providers.keys.sorted().joined(separator: ", ")))
-        timers:    \(wheel.registeredCount) on a \(wheel.currentTickInterval)s shared tick
+        timers:    \(wheel.registeredCount) fastest interval \(wheel.currentTickInterval)s
         suspended: \(wheel.isSuspended)
         """
     }

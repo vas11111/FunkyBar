@@ -27,12 +27,14 @@ public enum TokenResolver {
 
         // Tokens may reference other tokens; settle the theme first.
         var settled = theme
+        var settleFailed = false
         for _ in 0 ..< maxDepth {
             var pass = ConfigDiagnostics()
             let next = substitute(in: settled, theme: settled, diagnostics: &pass)
             if pass.hasErrors {
                 diagnostics.merge(pass)
-                return root
+                settleFailed = true
+                break
             }
             if next == settled { break }
             settled = next
@@ -42,9 +44,26 @@ public enum TokenResolver {
         // a = "$a") rather than diverging, so comparing passes cannot detect
         // it. Instead look for any surviving reference that still resolves:
         // an unresolved-but-resolvable token is by definition circular.
-        reportCycles(in: settled, theme: settled, path: [], diagnostics: &diagnostics)
+        if !settleFailed {
+            reportCycles(in: settled, theme: settled, path: [], diagnostics: &diagnostics)
+        }
 
-        return substitute(in: root, theme: settled, diagnostics: &diagnostics)
+        // Substitute everything outside the theme even when settling failed.
+        // Returning the raw root there dropped every unknown-token error in
+        // the rest of the file, so a user fixed their tokens in two rounds.
+        // The theme itself is not substituted again: its errors are already
+        // reported, and a second pass would report them twice.
+        var out = TOMLTable(location: root.location)
+        for (key, node) in root.entries {
+            if key == "theme" {
+                out.insert(TOMLNode(.table(settled), at: node.location), for: key)
+            } else {
+                var budget = Budget()
+                out.insert(substitute(node: node, theme: settled, diagnostics: &diagnostics,
+                                      depth: 1, budget: &budget), for: key)
+            }
+        }
+        return out
     }
 
     private static func reportCycles(
@@ -125,6 +144,18 @@ public enum TokenResolver {
         case .string(let text):
             guard let path = tokenPath(text) else { return node }
             guard let resolved = lookup(path, in: theme) else {
+                // '-' made names like "$HOME-dir" look like tokens. Before it
+                // was allowed they were plain text, so an unresolved one stays
+                // text and only warns, rather than refusing to load a config
+                // that worked.
+                if text.contains("-") {
+                    diagnostics.warn(
+                        "'\(text)' looks like a theme token but none matches; using it as text",
+                        at: node.location,
+                        hint: available(in: theme)
+                    )
+                    return node
+                }
                 diagnostics.error(
                     "unknown theme token '\(text)'",
                     at: node.location,
@@ -163,8 +194,10 @@ public enum TokenResolver {
         let body = String(text.dropFirst())
 
         // Reject anything that is not purely a dotted identifier, so templates
-        // like "${price}" and literals like "$5" fall through untouched.
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._"))
+        // like "${price}" and literals like "$5" fall through untouched. '-'
+        // is allowed because TOML bare keys allow it: without it
+        // `$accent-dark` was never a reference and rendered literally.
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
         guard body.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
         guard let first = body.first, first.isLetter || first == "_" else { return nil }
         guard !body.hasSuffix("."), !body.contains("..") else { return nil }

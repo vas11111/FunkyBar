@@ -58,9 +58,19 @@ public final class BarPanel: NSPanel {
         frameRect
     }
 
+    /// Assigns only what changed: both setters reach the window server, and
+    /// this runs on every reposition, including each screen-parameter change.
     public func apply(_ config: BarConfig) {
-        level = Self.level(for: config.topmost)
+        let newLevel = Self.level(for: config.topmost)
+        if level != newLevel { level = newLevel }
+        let behavior = Self.collectionBehavior(for: config)
+        if collectionBehavior != behavior { collectionBehavior = behavior }
+    }
 
+    /// The collection behaviour a config asks for. Public so the self-test
+    /// checks the window against the config rather than against one fixed
+    /// expectation that a valid `sticky = false` config fails.
+    public static func collectionBehavior(for config: BarConfig) -> NSWindow.CollectionBehavior {
         var behavior: NSWindow.CollectionBehavior = [.ignoresCycle, .stationary]
         if config.sticky {
             behavior.insert(.canJoinAllSpaces)
@@ -70,10 +80,10 @@ public final class BarPanel: NSPanel {
         if config.showInFullscreen {
             behavior.insert(.fullScreenAuxiliary)
         }
-        collectionBehavior = behavior
+        return behavior
     }
 
-    static func level(for policy: TopmostPolicy) -> NSWindow.Level {
+    public static func level(for policy: TopmostPolicy) -> NSWindow.Level {
         switch policy {
         case .off:
             return .normal
