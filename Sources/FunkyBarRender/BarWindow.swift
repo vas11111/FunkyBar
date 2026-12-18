@@ -58,9 +58,13 @@ public final class BarPanel: NSPanel {
         frameRect
     }
 
+    /// Assigns only what changed: both setters reach the window server, and
+    /// this runs on every reposition, including each screen-parameter change.
     public func apply(_ config: BarConfig) {
-        level = Self.level(for: config.topmost)
-        collectionBehavior = Self.collectionBehavior(for: config)
+        let newLevel = Self.level(for: config.topmost)
+        if level != newLevel { level = newLevel }
+        let behavior = Self.collectionBehavior(for: config)
+        if collectionBehavior != behavior { collectionBehavior = behavior }
     }
 
     /// The collection behaviour a config asks for. Public so the self-test

@@ -35,7 +35,7 @@ final class BarDisplay {
     private(set) var screen: NSScreen
     private(set) var lastLayout: BarLayout?
 
-    init(screen: NSScreen, config: BarConfig) {
+    init(screen: NSScreen, config: BarConfig, shapes: ShapedTextCache, images: ImageCache) {
         self.screen = screen
         let frame = BarDisplay.frame(for: screen, config: config)
 
@@ -43,7 +43,7 @@ final class BarDisplay {
         view = BarView(frame: CGRect(origin: .zero, size: frame.size))
         panel.contentView = view
 
-        tree = BarLayerTree(root: view.layer!)
+        tree = BarLayerTree(root: view.layer!, shapes: shapes, images: images)
         tree.setContentsScale(BarDisplay.renderScale(for: screen))
     }
 
@@ -80,8 +80,11 @@ final class BarDisplay {
         let frame = BarDisplay.frame(for: screen, config: config)
         if panel.frame != frame {
             panel.setFrame(frame, display: false)
-            view.frame = CGRect(origin: .zero, size: frame.size)
         }
+        // Checked separately: AppKit can resize the content view on its own
+        // when the frame changes, and a mismatch here misplaces every item.
+        let viewFrame = CGRect(origin: .zero, size: frame.size)
+        if view.frame != viewFrame { view.frame = viewFrame }
         panel.apply(config)
         tree.setContentsScale(BarDisplay.renderScale(for: screen))
     }
@@ -102,7 +105,7 @@ final class BarDisplay {
         tree.apply(layout: result, nodes: nodes, config: config)
     }
 
-    func invalidateImages() { tree.invalidateContent() }
+    func invalidateImages() { tree.forgetAppliedImages() }
 
     /// The topmost item under a point, or nil.
     func hitTest(_ point: CGPoint) -> String? {
@@ -128,7 +131,11 @@ public final class BarController {
     private var displays: [CGDirectDisplayID: BarDisplay] = [:]
     private var config: BarConfig
     private var nodes: [ResolvedNode] = []
-    private let measuring: CachingTextMeasurer
+    /// One shaping cache and one image cache for every display and popup.
+    /// The shaping cache is also the layout measurer, so a string shaped to
+    /// measure it is the same one drawn on each display.
+    private let measuring = ShapedTextCache()
+    private let images = ImageCache()
     private var hovered: String?
     private var hoveredDisplay: CGDirectDisplayID?
     private var hoverWork: DispatchWorkItem?
@@ -143,6 +150,8 @@ public final class BarController {
     /// How long a hover popup survives the pointer leaving it or its item, so
     /// crossing the gap between the two does not close it.
     public var hoverCloseGrace: TimeInterval = 0.3
+    /// Whether any panel currently takes mouse events, for the early-out.
+    private var anyPanelInteractive = false
 
     /// Fired when a popup row with an action is clicked.
     public var onPopupAction: ((String, String) -> Void)?
@@ -151,7 +160,6 @@ public final class BarController {
 
     public init(config: BarConfig = BarConfig()) {
         self.config = config
-        self.measuring = CachingTextMeasurer(CoreTextMeasurer())
         observeScreenChanges()
         observePointer()
     }
@@ -180,29 +188,43 @@ public final class BarController {
     }
 
     private func pointerMoved(to screenPoint: CGPoint) {
+        // The global monitor fires on every pointer move anywhere on the
+        // system. Away from every bar, with nothing hovered and every panel
+        // already click-through, there is nothing to update.
+        if hovered == nil, !anyPanelInteractive,
+           !displays.values.contains(where: { $0.panel.frame.containsPointer(screenPoint) }) {
+            return
+        }
+
         var hitItem: String?
         var hitDisplay: CGDirectDisplayID?
+        var interactive = false
 
         for (id, display) in displays {
-            guard display.panel.frame.containsPointer(screenPoint) else {
-                display.panel.ignoresMouseEvents = true
-                continue
+            let frame = display.panel.frame
+            var item: String?
+            if frame.containsPointer(screenPoint) {
+                // The layout's hit test is half-open, and the pointer at the
+                // very top of a screen reports y == maxY, so pull it inside.
+                let local = CGPoint(
+                    x: screenPoint.x - frame.minX,
+                    y: min(screenPoint.y - frame.minY, frame.height.nextDown)
+                )
+                item = display.hitTest(local)
             }
-            // The layout's hit test is half-open, and the pointer at the very
-            // top of a screen reports y == maxY, so pull it inside.
-            let local = CGPoint(
-                x: screenPoint.x - display.panel.frame.minX,
-                y: min(screenPoint.y - display.panel.frame.minY, display.panel.frame.height.nextDown)
-            )
-            let item = display.hitTest(local)
             // Interactive only over an item; everywhere else the pointer falls
-            // through to whatever is beneath, including the menu bar.
-            display.panel.ignoresMouseEvents = (item == nil)
+            // through to whatever is beneath, including the menu bar. Compared
+            // first because the setter reaches the window server, and this
+            // ran for every panel on every system-wide mouse move.
+            let ignores = item == nil
+            if display.panel.ignoresMouseEvents != ignores { display.panel.ignoresMouseEvents = ignores }
+            if !ignores { interactive = true }
             if let item {
                 hitItem = item
                 hitDisplay = id
             }
         }
+        anyPanelInteractive = interactive
 
         guard hitItem != hovered || hitDisplay != hoveredDisplay else { return }
         hoverWork?.cancel()
@@ -247,6 +269,7 @@ public final class BarController {
         // shipping stale metrics or a stale fallback.
         FontResolver.invalidate()
         measuring.invalidate()
+        images.invalidate()
         for display in displays.values { display.invalidateImages() }
         // Repositions every existing display and creates any new one.
         syncDisplays()
@@ -261,7 +284,8 @@ public final class BarController {
         prunePopups()
         guard !isSuspended else { return }
         // A visible popup must follow its provider, not freeze at whatever was
-        // true when it opened.
+        // true when it opened. The popup compares its inputs, so a tick that
+        // changed some other item costs a comparison here, not a redraw.
         for (id, popup) in popups where popup.isVisible { refreshPopup(id) }
     }
 
@@ -397,7 +421,7 @@ public final class BarController {
         popupDisplay[itemID] = displayID
 
         let popup = popups[itemID] ?? {
-            let created = PopupWindow(itemID: itemID, config: self.config)
+            let created = PopupWindow(itemID: itemID, config: self.config, shapes: self.measuring)
             created.onRowClick = { [weak self] item, row in
                 guard let action = row.action else { return }
                 self?.onPopupAction?(item, action)
@@ -571,7 +595,8 @@ public final class BarController {
                 existing.update(screen: screen)
                 existing.reposition(config: config)
             } else {
-                let display = BarDisplay(screen: screen, config: config)
+                let display = BarDisplay(screen: screen, config: config,
+                                         shapes: measuring, images: images)
                 wire(display, id: id)
                 displays[id] = display
                 display.show()
@@ -586,6 +611,7 @@ public final class BarController {
             closePopup(itemID)
             popupDisplay.removeValue(forKey: itemID)
         }
+        if displays.isEmpty { anyPanelInteractive = false }
     }
 
     private func wire(_ display: BarDisplay, id displayID: CGDirectDisplayID) {
@@ -643,11 +669,10 @@ public final class BarController {
     public func resume() {
         isSuspended = false
         measuring.invalidate()
+        // syncDisplays repositions every display it keeps; repeating that
+        // here sent each panel's frame and window settings twice per wake.
         syncDisplays()
-        for display in displays.values {
-            display.reposition(config: config)
-            display.show()
-        }
+        for display in displays.values { display.show() }
         redraw()
     }
 

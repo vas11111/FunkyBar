@@ -13,11 +13,13 @@ import ImageIO
 /// shell loop and needs a separate `rebuild` path to avoid flashing. Here the
 /// rows are data and the panel is reused.
 @MainActor
-final class PopupWindow {
+@_spi(Testing) public final class PopupWindow {
 
     /// Row geometry, kept simple: a vertical stack sized to the widest row.
     private struct RowLayout {
         let row: PopupRow
+        let shapedIcon: ShapedText?
+        let shapedLabel: ShapedText?
         let frame: CGRect
         let icon: CGRect
         let label: CGRect
@@ -27,7 +29,21 @@ final class PopupWindow {
     private let view: BarView
     private let root: CALayer
     private let content = CALayer()
-    private let shaper = CoreTextShaper()
+    private let shapes: ShapedTextCache
+
+    /// Everything `apply` depends on. An open popup is refreshed on every
+    /// node change, which under a seconds clock is every second; when none of
+    /// this moved, the refresh is a comparison and nothing else.
+    private struct Inputs: Equatable {
+        let rows: [PopupRow]
+        let spec: PopupSpec
+        let defaults: DefaultsConfig
+        let anchor: CGRect
+        let screen: CGRect
+        let barConfig: BarConfig
+        let contentsScale: CGFloat
+    }
+    private var applied: Inputs?
 
     private var rows: [RowLayout] = []
     private var rowLayers: [String: (background: CALayer, icon: TextLayer, label: TextLayer)] = [:]
@@ -45,8 +61,9 @@ final class PopupWindow {
     /// pending close can be cancelled when the pointer reaches it.
     var onMouseInside: (() -> Void)?
 
-    init(itemID: String, config: BarConfig) {
+    public init(itemID: String, config: BarConfig, shapes: ShapedTextCache = ShapedTextCache()) {
         self.itemID = itemID
+        self.shapes = shapes
 
         panel = BarPanel(frame: CGRect(x: 0, y: 0, width: 10, height: 10), config: config)
         view = BarView(frame: CGRect(x: 0, y: 0, width: 10, height: 10))
@@ -79,8 +96,10 @@ final class PopupWindow {
 
     // MARK: - Content
 
-    /// Lays the rows out and sizes the panel to fit.
-    func apply(
+    /// Lays the rows out and sizes the panel to fit. Returns false, having
+    /// done nothing, when every input matches the last call.
+    @discardableResult
+    public func apply(
         rows newRows: [PopupRow],
         spec: PopupSpec,
         defaults: DefaultsConfig,
@@ -88,7 +107,13 @@ final class PopupWindow {
         screen: NSScreen,
         barConfig: BarConfig,
         contentsScale: CGFloat
-    ) {
+    ) -> Bool {
+        let inputs = Inputs(rows: newRows, spec: spec, defaults: defaults, anchor: anchor,
+                            screen: screen.visibleFrame, barConfig: barConfig,
+                            contentsScale: contentsScale)
+        guard inputs != applied else { return false }
+        applied = inputs
+
         let newRows = newRows.isEmpty
             ? [PopupRow(id: "empty", label: "No data available")] : newRows
         let iconFont = defaults.icon.font
@@ -100,11 +125,17 @@ final class PopupWindow {
 
         // Two columns: icons left-aligned, labels aligned to the widest icon,
         // so ports and process names line up instead of ragging.
+        // Shaped once here and handed to the draw pass; the measuring pass
+        // and the drawing pass used to shape every row separately.
         var iconWidths: [CGFloat] = []
         var labelWidths: [CGFloat] = []
+        var shapedRows: [(icon: ShapedText?, label: ShapedText?)] = []
         for row in newRows {
-            iconWidths.append(shaper.shape(row.icon, font: iconFont)?.width ?? 0)
-            labelWidths.append(shaper.shape(row.label, font: labelFont)?.width ?? 0)
+            let icon = shapes.shaped(row.icon, font: iconFont)
+            let label = shapes.shaped(row.label, font: labelFont)
+            shapedRows.append((icon, label))
+            iconWidths.append(icon?.width ?? 0)
+            labelWidths.append(label?.width ?? 0)
         }
         let iconColumn = iconWidths.max() ?? 0
         let labelColumn = labelWidths.max() ?? 0
@@ -140,6 +171,8 @@ final class PopupWindow {
 
             laid.append(RowLayout(
                 row: row,
+                shapedIcon: shapedRows[index].icon,
+                shapedLabel: shapedRows[index].label,
                 frame: frame,
                 icon: CGRect(x: iconX, y: frame.midY - iconFont.size / 2,
                              width: iconWidth, height: iconFont.size),
@@ -154,12 +187,14 @@ final class PopupWindow {
                                          edge: barConfig.edge, alignment: spec.alignment)
         contentHeight = height
         scrollOffset = min(scrollOffset, max(0, height - frame.height))
-        panel.setFrame(frame, display: false)
-        view.frame = CGRect(origin: .zero, size: frame.size)
+        if panel.frame != frame { panel.setFrame(frame, display: false) }
+        let viewFrame = CGRect(origin: .zero, size: frame.size)
+        if view.frame != viewFrame { view.frame = viewFrame }
         panel.apply(barConfig)
 
         draw(spec: spec, defaults: defaults, size: frame.size,
              contentsScale: contentsScale)
+        return true
     }
 
     private func positionContent() {
@@ -216,10 +251,8 @@ final class PopupWindow {
             layers.background.backgroundColor = NSColor.clear.cgColor
 
             let color = (layout.row.color ?? defaults.label.color).cgColor
-            configure(layers.icon, text: layout.row.icon, font: defaults.icon.font,
-                      color: color, rect: layout.icon)
-            configure(layers.label, text: layout.row.label, font: defaults.label.font,
-                      color: color, rect: layout.label)
+            configure(layers.icon, shaped: layout.shapedIcon, color: color, rect: layout.icon)
+            configure(layers.label, shaped: layout.shapedLabel, color: color, rect: layout.label)
         }
 
         for (id, layers) in rowLayers where !live.contains(id) {
@@ -232,23 +265,24 @@ final class PopupWindow {
         CATransaction.commit()
     }
 
-    private func configure(_ layer: TextLayer, text: String, font: FontSpec, color: CGColor, rect: CGRect) {
-        guard let shaped = shaper.shape(text, font: font) else {
-            layer.isHidden = true
+    private func configure(_ layer: TextLayer, shaped: ShapedText?, color: CGColor, rect: CGRect) {
+        guard let shaped else {
+            if !layer.isHidden { layer.isHidden = true }
             return
         }
-        layer.isHidden = false
+        if layer.isHidden { layer.isHidden = false }
         layer.shaped = shaped
         layer.color = color
 
         let pen = shaped.penPoint
         let baselineY = (rect.midY - (shaped.ascent - shaped.descent) / 2).rounded(.down)
-        layer.frame = CGRect(
+        let frame = CGRect(
             x: rect.minX - pen.x,
             y: baselineY - pen.y,
             width: shaped.drawingSize.width,
             height: shaped.drawingSize.height
         )
+        if layer.frame != frame { layer.frame = frame }
         layer.penPoint = pen
     }
 
@@ -260,14 +294,42 @@ final class PopupWindow {
         panel.orderFrontRegardless()
     }
 
-    func hide() {
+    /// Hides the panel and drops the row layers with their bitmaps.
+    ///
+    /// A hidden popup used to keep every row rasterised until the next
+    /// reload; for a ports list that is a bitmap per icon and label per row,
+    /// held for something nobody can see. Reopening re-applies from scratch,
+    /// which is one shaping pass from a warm cache.
+    @_spi(Testing) public func hide() {
         guard isVisible else { return }
         isVisible = false
         panel.orderOut(nil)
+        releaseRows()
     }
+
+    private func releaseRows() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for layers in rowLayers.values {
+            layers.background.removeFromSuperlayer()
+            layers.icon.removeFromSuperlayer()
+            layers.label.removeFromSuperlayer()
+        }
+        CATransaction.commit()
+        rowLayers.removeAll()
+        rows.removeAll()
+        applied = nil
+    }
+
+    @_spi(Testing) public var rowLayerCount: Int { rowLayers.count }
+
+    /// Puts the popup in the visible state without ordering the panel in, so
+    /// a test can exercise `hide` without putting a window on screen.
+    @_spi(Testing) public func markVisibleForTesting() { isVisible = true }
 
     func close() {
         hide()
+        releaseRows()
         panel.close()
     }
 
@@ -301,7 +363,7 @@ final class PopupWindow {
 
     /// True when the point, in screen coordinates, is inside the popup.
     ///
-    /// Inclusive at the top edge: `NSEvent.mouseLocation` reports the topmost
+    /// Inclusive on every edge: `NSEvent.mouseLocation` reports the topmost
     /// pixel row of a screen as `maxY`, which a half-open `contains` misses.
     func contains(screenPoint: CGPoint) -> Bool {
         isVisible && panel.frame.containsPointer(screenPoint)
