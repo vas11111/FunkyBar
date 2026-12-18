@@ -360,7 +360,15 @@ final class BarLayerTree {
         layer.removeFromSuperlayer()
     }
 
-    func invalidateImageCache() {
+    /// Drops decoded images and forgets which text each layer was shaped
+    /// from, so the next apply re-reads artwork and reshapes every string.
+    /// Without the second half, a font that resolved to the fallback stays
+    /// the fallback on every layer whose text did not change.
+    func invalidateContent() {
         imageCache.removeAllObjects()
+        for key in items.keys {
+            items[key]?.iconText = ""
+            items[key]?.labelText = ""
+        }
     }
 }

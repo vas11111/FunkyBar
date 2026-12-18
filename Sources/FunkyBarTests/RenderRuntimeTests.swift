@@ -1,5 +1,6 @@
 import Foundation
 import TestKit
+import FunkyBarCore
 @_spi(Testing) import FunkyBarRender
 
 let hoverPopupTests = Suite("Hover popups") { s in
@@ -65,4 +66,14 @@ let hoverPopupTests = Suite("Hover popups") { s in
     }
 }
 
-let renderRuntimeSuites: [Suite] = [hoverPopupTests]
+let renderReloadTests = Suite("Render reload") { s in
+
+    s.test("a reload forgets fallback fonts") { t in
+        _ = FontResolver.font(for: FontSpec(family: "Not Installed Yet", size: 12))
+        t.expect(FontResolver.cachedCount > 0, "lookup should be cached")
+        FontResolver.invalidate()
+        t.expectEqual(FontResolver.cachedCount, 0, "a reload must ask for every font again")
+    }
+}
+
+let renderRuntimeSuites: [Suite] = [renderReloadTests, hoverPopupTests]

@@ -102,7 +102,7 @@ final class BarDisplay {
         tree.apply(layout: result, nodes: nodes, config: config)
     }
 
-    func invalidateImages() { tree.invalidateImageCache() }
+    func invalidateImages() { tree.invalidateContent() }
 
     /// The topmost item under a point, or nil.
     func hitTest(_ point: CGPoint) -> String? {
@@ -229,24 +229,61 @@ public final class BarController {
     // MARK: - Config
 
     public func apply(config newConfig: BarConfig) {
+        apply(config: newConfig, nodes: nodes)
+    }
+
+    /// Applies a reloaded config together with the nodes resolved from it,
+    /// in one layout pass and one transaction per display.
+    ///
+    /// A reload used to clear the nodes, redraw the new config with no items
+    /// (removing every item layer), and only then re-resolve and recreate them
+    /// all on the next turn. That could present a blank bar for a frame on
+    /// every save of the config, and threw away layers that had not changed.
+    public func apply(config newConfig: BarConfig, nodes newNodes: [ResolvedNode]) {
         config = newConfig
-        // A reload may have changed fonts or sizes, and rebuilding the
-        // measurement cache costs far less than shipping stale metrics.
+        nodes = newNodes
+        // A reload may have changed fonts or sizes, or installed a font that
+        // was missing, and rebuilding these caches costs far less than
+        // shipping stale metrics or a stale fallback.
+        FontResolver.invalidate()
         measuring.invalidate()
         for display in displays.values { display.invalidateImages() }
+        // Repositions every existing display and creates any new one.
         syncDisplays()
-        for display in displays.values { display.reposition(config: config) }
         redraw()
+        prunePopups()
     }
 
     public func apply(nodes newNodes: [ResolvedNode]) {
         guard nodes != newNodes else { return }
         nodes = newNodes
         redraw()
+        prunePopups()
         guard !isSuspended else { return }
         // A visible popup must follow its provider, not freeze at whatever was
         // true when it opened.
         for (id, popup) in popups where popup.isVisible { refreshPopup(id) }
+    }
+
+    /// Drops popup windows whose item no longer exists.
+    ///
+    /// A repeated item's clones come and go with its provider, and each
+    /// opened clone left a panel behind until the next reload.
+    private func prunePopups() {
+        guard !popups.isEmpty else { return }
+        var live = Set<String>()
+        for node in nodes {
+            switch node {
+            case .item(let item): live.insert(item.id)
+            case .group(let group): for item in group.items { live.insert(item.id) }
+            }
+        }
+        for (id, popup) in popups where !live.contains(id) {
+            closePopup(id)
+            popup.close()
+            popups.removeValue(forKey: id)
+            popupDisplay.removeValue(forKey: id)
+        }
     }
 
     /// Latest popup contents for an item, supplied by its provider.
@@ -264,7 +301,8 @@ public final class BarController {
         popupRows.removeAll()
         popupDisplay.removeAll()
         popupConfig = nil
-        nodes.removeAll()
+        // The nodes stay: the reload applies its own in one pass, and until
+        // then the bar keeps showing what it had rather than nothing.
         hovered = nil
         hoveredDisplay = nil
         hoverWork?.cancel()
@@ -448,7 +486,12 @@ public final class BarController {
             }
         }
 
-        for case .timeout(let seconds) in spec.dismiss {
+        // Several timeouts can be listed; the earliest is the one that ends
+        // the popup. Scheduling each in turn kept only the last one's work
+        // item, so a later, longer timeout silently replaced a shorter one.
+        var seconds: Double?
+        for case .timeout(let value) in spec.dismiss { seconds = min(seconds ?? value, value) }
+        if let seconds {
             let work = DispatchWorkItem { [weak self] in
                 MainActor.assumeIsolated { self?.closePopup(itemID) }
             }
@@ -496,6 +539,7 @@ public final class BarController {
         removeDismissal()
         for popup in popups.values { popup.close() }
         popups.removeAll()
+        popupDisplay.removeAll()
         for display in displays.values { display.close() }
         displays.removeAll()
     }
@@ -540,6 +584,7 @@ public final class BarController {
         }
         for (itemID, displayID) in popupDisplay where displayID != 0 && !live.contains(displayID) {
             closePopup(itemID)
+            popupDisplay.removeValue(forKey: itemID)
         }
     }
 

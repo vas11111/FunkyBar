@@ -47,6 +47,24 @@ public enum FontResolver {
         return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
 
+    /// Forgets every resolved font, fallbacks included.
+    ///
+    /// A family that was missing at launch resolves to the monospaced
+    /// fallback, and that answer used to be kept for the life of the process:
+    /// installing the font and reloading the config changed nothing until a
+    /// restart. A reload calls this, so the next lookup asks again.
+    public static func invalidate() {
+        lock.lock()
+        cache.removeAll()
+        lock.unlock()
+    }
+
+    @_spi(Testing) public static var cachedCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return cache.count
+    }
+
     public static func isAvailable(_ spec: FontSpec) -> Bool {
         NSFontManager.shared.availableFontFamilies.contains(spec.family)
     }

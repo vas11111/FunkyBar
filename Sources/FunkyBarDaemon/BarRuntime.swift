@@ -44,8 +44,10 @@ final class BarRuntime {
                 MainActor.assumeIsolated {
                     guard let self, self.isRunning, self.generation == generation,
                           let provider = self.providers[providerID],
-                          let update = provider.refresh() else { return }
-                    self.ingest(update)
+                          let update = provider.refresh(),
+                          // ingest already pushed any new rows to the popup;
+                          // an unchanged snapshot needs no layout pass.
+                          self.ingest(update) else { return }
                     self.rebuild()
                 }
             }
@@ -101,9 +103,11 @@ final class BarRuntime {
 
         config = outcome.config
         controller.resetContent()
-        controller.apply(config: config.bar)
         rebuildProviders()
-        rebuild()
+        // Config and nodes together, after the providers' first refresh has
+        // filled the inputs: one layout pass, so unchanged items keep their
+        // layers and the bar never shows a frame without its items.
+        controller.apply(config: config.bar, nodes: ConfigResolver.resolve(config, inputs: inputs))
         return outcome.diagnostics
     }
 
