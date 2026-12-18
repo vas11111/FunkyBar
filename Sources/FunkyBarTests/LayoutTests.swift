@@ -384,7 +384,8 @@ let resolverTests = Suite("Item resolution") { s in
 
     s.test("truncation counts grapheme clusters, not bytes") { t in
         // Upstream issue #784 cuts CJK mid-character.
-        t.expectEqual(ItemResolver.truncate("日本語テキスト", to: 3), "日本語…")
+        // The ellipsis counts toward the limit, so 4 keeps three characters.
+        t.expectEqual(ItemResolver.truncate("日本語テキスト", to: 4), "日本語…")
         t.expectEqual(ItemResolver.truncate("hello", to: 10), "hello")
         t.expectEqual(ItemResolver.truncate("hello", to: 0), "hello")
     }

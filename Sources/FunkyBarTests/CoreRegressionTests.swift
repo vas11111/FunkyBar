@@ -297,7 +297,214 @@ let coreDiagnosticsRegressionTests = Suite("Core regressions: tokens and diagnos
     }
 }
 
+private let layoutMeasurer = FixedAdvanceMeasurer(advanceRatio: 0.5, lineHeightRatio: 1.0)
+private let layoutFont = FontSpec(family: "Test", size: 10)
+
+private func dynamicConfig(_ source: String) throws -> Config {
+    let outcome = try decode(source)
+    if outcome.diagnostics.hasErrors {
+        throw outcome.diagnostics
+    }
+    return outcome.config
+}
+
+private func flatIDs(_ nodes: [ResolvedNode]) -> [String] {
+    nodes.flatMap { node -> [String] in
+        switch node {
+        case .item(let item): [item.id]
+        case .group(let group): [group.id] + group.items.map(\.id)
+        }
+    }
+}
+
+let coreLayoutRegressionTests = Suite("Core regressions: ids and geometry") { s in
+
+    s.test("a dynamic repeat drops duplicate values and declared ids") { t in
+        // The layer tree keys by id, so either duplicate made an item vanish.
+        let config = try dynamicConfig("""
+        [[item]]
+        id = "ws.1"
+        label = "static"
+        [[item]]
+        id = "ws"
+        provider = "aerospace"
+        repeat = "workspace"
+        label = "{workspace}"
+        """)
+        let nodes = ConfigResolver.resolve(
+            config, inputs: .init(repeats: ["ws": ["1", "2", "2", "3", "1"]]))
+        let ids = flatIDs(nodes)
+        t.expectEqual(ids, ["ws.1", "ws", "ws.2", "ws.3"])
+        t.expectEqual(Set(ids).count, ids.count)
+    }
+
+    s.test("two dynamic templates cannot generate the same id") { t in
+        let config = try dynamicConfig("""
+        [[item]]
+        id = "a"
+        provider = "aerospace"
+        repeat = "workspace"
+        label = "{workspace}"
+        [[item]]
+        id = "a.b"
+        provider = "aerospace"
+        repeat = "workspace"
+        label = "{workspace}"
+        """)
+        // "a" + "b.c" and "a.b" + "c" both spell "a.b.c"; and "a" + "b" is the
+        // declared template "a.b".
+        let nodes = ConfigResolver.resolve(
+            config, inputs: .init(repeats: ["a": ["b.c", "b", "x"], "a.b": ["c", "d"]]))
+        // One survivor is placed as a bare item, not an implicit group.
+        t.expectEqual(flatIDs(nodes), ["a", "a.b.c", "a.x", "a.b.d"])
+    }
+
+    s.test("item(withID:) prefers the longest dynamic template") { t in
+        // `ws.extra.1` used to resolve to `ws` with repeat value "extra.1".
+        let config = try dynamicConfig("""
+        [[item]]
+        id = "ws"
+        provider = "aerospace"
+        repeat = "workspace"
+        label = "a"
+        [[item]]
+        id = "ws.extra"
+        provider = "aerospace"
+        repeat = "workspace"
+        label = "b"
+        """)
+        let clone = try t.require(config.item(withID: "ws.extra.1"))
+        t.expectEqual(clone.repeatTemplateID, "ws.extra")
+        t.expectEqual(clone.repeatValue, "1")
+        t.expectEqual(clone.label.template.source, "b")
+        t.expectEqual(config.item(withID: "ws.dev.ops")?.repeatValue, "dev.ops")
+        t.expectEqual(config.item(withID: "ws")?.repeatValue, nil)
+        t.expectNil(config.item(withID: "nope"))
+    }
+
+    s.test("the id index follows mutation of nodes") { t in
+        var config = Config()
+        t.expectNil(config.item(withID: "x"))
+        config.nodes.append(.item(ItemConfig(id: "x")))
+        t.expectEqual(config.item(withID: "x")?.id, "x")
+        var group = GroupConfig(id: "g")
+        group.items = [ItemConfig(id: "y")]
+        config.nodes = [.group(group)]
+        t.expectNil(config.item(withID: "x"))
+        t.expectEqual(config.item(withID: "y")?.id, "y")
+        // Equality ignores the derived index.
+        var other = Config()
+        other.nodes = config.nodes
+        t.expectEqual(other, config)
+    }
+
+    s.test("a repeat value starting with a combining mark keeps its template") { t in
+        // dropLast(repeatValue.count + 1) counted Characters, and ".\u{301}"
+        // is one Character, so the template id lost a letter.
+        let config = try dynamicConfig("""
+        [[item]]
+        id = "ws"
+        provider = "aerospace"
+        repeat = "workspace"
+        label = "{workspace}"
+        [[item]]
+        id = "m"
+        label = "{repeat}"
+        repeat = ["\\u0301x"]
+        """)
+        let value = "\u{301}x"
+        let clone = try t.require(config.item(withID: "ws." + value))
+        t.expectEqual(clone.repeatTemplateID, "ws")
+        t.expectEqual(clone.repeatValue.map(scalars), scalars(value))
+        t.expectEqual(clone.templateID, "ws")
+
+        let fields = ConfigResolver.values(for: clone, inputs: .init(values: ["ws": ["shared": "yes"]]))
+        t.expectEqual(fields["shared"], "yes")
+
+        let staticClone = try t.require(config.item(withID: "m." + value))
+        t.expectEqual(staticClone.templateID, "m")
+        let staticFields = ConfigResolver.values(for: staticClone, inputs: .init(values: ["m": ["k": "v"]]))
+        t.expectEqual(staticFields["k"], "v")
+
+        // A hand-built clone without the stored id strips on scalars too.
+        var manual = ItemConfig(id: "ws." + value)
+        manual.repeatValue = value
+        t.expectEqual(manual.templateID, "ws")
+    }
+
+    s.test("max_chars counts the ellipsis and rejects negatives") { t in
+        t.expectEqual(ItemResolver.truncate("hello world", to: 5), "hell…")
+        t.expectEqual(ItemResolver.truncate("hello", to: 5), "hello")
+        t.expectEqual(ItemResolver.truncate("hello", to: 1), "h")
+        t.expectEqual(ItemResolver.truncate("hello", to: nil), "hello")
+        for limit in 1 ... 6 {
+            t.expect(ItemResolver.truncate("日本語テキスト", to: limit).count <= limit, "limit \(limit)")
+        }
+
+        let negative = try decode("[[item]]\nid = \"x\"\nlabel = { text = \"hi\", max_chars = -1 }\n")
+        t.expectContains(try t.require(negative.diagnostics.errors.first).message, "must not be negative")
+
+        let zero = try decode("""
+        [defaults.label]
+        max_chars = 3
+        [[item]]
+        id = "x"
+        label = { text = "hello", max_chars = 0 }
+        """)
+        t.expectEqual(messages(zero.diagnostics.items), [])
+        t.expectNil(zero.config.item(withID: "x")?.label.maxCharacters, "0 lifts an inherited cap")
+    }
+
+    s.test("negative padding cannot produce a negative width") { t in
+        var item = ResolvedItem(id: "x")
+        item.label = "ab"
+        item.labelFont = layoutFont
+        item.padding = Insets(top: -100, leading: -50, bottom: -100, trailing: -50)
+        item.style.color = .white
+        item.style.padding = Insets(top: 0, leading: -100, bottom: 0, trailing: -100)
+        let layout = LayoutEngine.layout(nodes: [.item(item)], bar: BarConfig(), width: 500,
+                                         measuring: layoutMeasurer)
+        let frame = try t.require(layout.item("x"))
+        t.expect(frame.frame.width >= 0 && frame.frame.height >= 0, "\(frame.frame)")
+        t.expect(frame.background.width >= 0 && frame.background.height >= 0, "\(frame.background)")
+        t.expect(frame.frame.minX.isFinite && frame.frame.minY.isFinite)
+    }
+
+    s.test("a popup on a screen narrower than its gap stays finite") { t in
+        // insetBy returned CGRect.null, so the frame came back infinite.
+        for screen in [CGRect(x: 0, y: 0, width: 6, height: 6), CGRect(x: 10, y: 10, width: 0, height: 0)] {
+            let frame = PopupPlacement.frame(size: CGSize(width: 200, height: 100),
+                                             anchor: CGRect(x: 0, y: 0, width: 10, height: 10),
+                                             screen: screen, edge: .top, gap: 4)
+            t.expect(frame.minX.isFinite && frame.minY.isFinite && frame.width.isFinite
+                     && frame.height.isFinite, "\(frame)")
+        }
+    }
+
+    s.test("contentWidth counts dynamic clones on their side") { t in
+        let config = try dynamicConfig("""
+        [[item]]
+        id = "ws"
+        position = "right"
+        provider = "aerospace"
+        repeat = "workspace"
+        label = "{workspace}"
+        [[item]]
+        id = "clock"
+        label = "12:00"
+        """)
+        let nodes = ConfigResolver.resolve(config, inputs: .init(repeats: ["ws": ["1", "2"]]))
+        let layout = LayoutEngine.layout(nodes: nodes, bar: config.bar, width: 1000,
+                                         measuring: layoutMeasurer)
+        let right = layout.items.filter { $0.id.hasPrefix("ws.") }.reduce(0) { $0 + $1.frame.width }
+        t.expect(right > 0)
+        t.expectEqual(layout.contentWidth(at: .right, in: config), right)
+        t.expectEqual(layout.contentWidth(at: .left, in: config), layout.item("clock")?.frame.width ?? -1)
+    }
+}
+
 let coreRegressionSuites: [Suite] = [
     coreTOMLRegressionTests,
     coreDiagnosticsRegressionTests,
+    coreLayoutRegressionTests,
 ]

@@ -130,12 +130,20 @@ public enum ItemResolver {
         return out
     }
 
-    /// Truncates on grapheme clusters, never bytes.
+    /// Truncates on grapheme clusters, never bytes, to at most `limit`
+    /// clusters including the ellipsis.
     ///
     /// Upstream issue #784: `max_chars` cuts CJK text mid-character because it
     /// counts bytes. `String.count` is cluster count, so this cannot.
+    ///
+    /// The ellipsis counts toward the limit: `max_chars` is a width budget,
+    /// and the earlier `prefix(limit) + "…"` drew limit + 1 characters. A
+    /// limit of 1 keeps the first character, since a lone "…" says nothing.
+    /// `nil` or a non-positive limit means none; the decoder maps
+    /// `max_chars = 0` to nil and rejects negatives.
     public static func truncate(_ text: String, to limit: Int?) -> String {
         guard let limit, limit > 0, text.count > limit else { return text }
-        return String(text.prefix(limit)) + "…"
+        if limit == 1 { return String(text.prefix(1)) }
+        return String(text.prefix(limit - 1)) + "…"
     }
 }

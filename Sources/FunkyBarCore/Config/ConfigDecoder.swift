@@ -162,7 +162,17 @@ public enum ConfigDecoder {
         if let color = reader.color("color") { spec.color = color }
         if let insets = reader.insets("padding") { spec.padding = insets }
         if let offset = reader.offset("offset") { spec.offset = offset }
-        if let max = reader.int("max_chars") { spec.maxCharacters = max }
+        if let max = reader.int("max_chars") {
+            // 0 means no limit, as in sketchybar; a negative cap means nothing
+            // and used to be ignored without a word.
+            if max < 0 {
+                reader.sink.error("'\(reader.path).max_chars' must not be negative, got \(max)",
+                                  at: reader.table["max_chars"]?.location ?? reader.location,
+                                  hint: "use 0 for no limit")
+            } else {
+                spec.maxCharacters = max == 0 ? nil : max
+            }
+        }
 
         return spec
     }
@@ -330,6 +340,7 @@ public enum ConfigDecoder {
                 var clone = item
                 clone.id = "\(baseID).\(value)"
                 clone.repeatValue = value
+                clone.repeatTemplateID = baseID
                 clone.repeatSource = .values(values)
                 return clone
             }

@@ -104,11 +104,14 @@ public struct BarLayout: Equatable, Sendable {
     public func group(_ id: String) -> GroupFrame? { groups.first { $0.id == id } }
 
     /// Total width occupied on one side, useful for overflow checks.
+    ///
+    /// Looks positions up through the config's id index; it used to rebuild
+    /// `allItems` per frame, which was quadratic and never matched a dynamic
+    /// repeat clone.
     public func contentWidth(at position: Position, in config: Config) -> Double {
-        items.filter { frame in
-            config.allItems.first { $0.id == frame.id }?.position == position
+        items.reduce(0) { total, frame in
+            config.position(ofItemID: frame.id) == position ? total + frame.frame.width : total
         }
-        .reduce(0) { $0 + $1.frame.width }
     }
 }
 
@@ -204,8 +207,8 @@ public enum LayoutEngine {
 
             let childrenHeight = children.map(\.height).max() ?? 0
             return Measured(
-                width: childrenWidth + group.padding.horizontal,
-                height: childrenHeight + group.padding.vertical,
+                width: max(0, childrenWidth + group.padding.horizontal),
+                height: max(0, childrenHeight + group.padding.vertical),
                 margin: group.margin,
                 children: children
             )
@@ -229,9 +232,11 @@ public enum LayoutEngine {
         case .fixed(let value): width = value
         }
 
+        // Negative padding is legal and can exceed the content; clamp rather
+        // than hand the render layer an inside-out rect.
         return Measured(
-            width: width,
-            height: contentHeight + item.padding.vertical,
+            width: max(0, width),
+            height: max(0, contentHeight + item.padding.vertical),
             margin: item.margin,
             children: []
         )
@@ -340,8 +345,8 @@ public enum LayoutEngine {
     private static func backgroundRect(for frame: CGRect, style: StyleSpec, bar: BarConfig) -> CGRect {
         guard style.isVisible else { return .zero }
 
-        let width = frame.width + style.padding.horizontal
-        let height = style.height ?? (frame.height + style.padding.vertical)
+        let width = max(0, frame.width + style.padding.horizontal)
+        let height = max(0, style.height ?? (frame.height + style.padding.vertical))
 
         return CGRect(
             x: frame.minX - style.padding.leading,
