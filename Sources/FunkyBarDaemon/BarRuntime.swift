@@ -353,6 +353,9 @@ final class BarRuntime {
 
     var displayCount: Int { controller.displayCount }
 
+    /// The bar config in force, for the self-test's expectations.
+    var barConfig: BarConfig { config.bar }
+
     @discardableResult
     func capture(to path: String) -> Bool { controller.capture(to: path) }
 
