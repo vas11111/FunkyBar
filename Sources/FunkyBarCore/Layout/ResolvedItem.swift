@@ -74,8 +74,11 @@ public enum ItemResolver {
     ) -> ResolvedItem {
         var values = values
         // `{repeat}` addresses the loop value, so a repeated item can key an
-        // image path or a provider channel off it.
-        if let repeatValue = item.repeatValue {
+        // image path or a provider channel off it. ConfigResolver.values has
+        // usually injected these already; only write when something is
+        // missing, since the write is what forces a copy of the dictionary.
+        if let repeatValue = item.repeatValue,
+           values["repeat"] != repeatValue || values["workspace"] == nil {
             values["repeat"] = repeatValue
             if values["workspace"] == nil { values["workspace"] = repeatValue }
         }
@@ -119,9 +122,19 @@ public enum ItemResolver {
             // A template can interpolate a provider value, and those are not
             // all trustworthy: a workspace named `../../../secret` would
             // otherwise point the bar at an arbitrary file.
-            image.resolvedPath = rendered.containsUpwardTraversal
-                ? nil
-                : (rendered as NSString).expandingTildeInPath
+            //
+            // Both checks are skipped when they cannot apply: this runs for
+            // every image item on every rebuild, and the NSString bridges
+            // dominated it.
+            if rendered.contains("..") && rendered.containsUpwardTraversal {
+                image.resolvedPath = nil
+            } else if rendered.hasPrefix("~") || rendered.contains("//") || rendered.hasSuffix("/") {
+                // expandingTildeInPath also collapses "//" and drops a
+                // trailing "/"; keep those paths on it so output is unchanged.
+                image.resolvedPath = (rendered as NSString).expandingTildeInPath
+            } else {
+                image.resolvedPath = rendered
+            }
             out.style.image = image
         }
 
@@ -130,12 +143,20 @@ public enum ItemResolver {
         return out
     }
 
-    /// Truncates on grapheme clusters, never bytes.
+    /// Truncates on grapheme clusters, never bytes, to at most `limit`
+    /// clusters including the ellipsis.
     ///
     /// Upstream issue #784: `max_chars` cuts CJK text mid-character because it
     /// counts bytes. `String.count` is cluster count, so this cannot.
+    ///
+    /// The ellipsis counts toward the limit: `max_chars` is a width budget,
+    /// and the earlier `prefix(limit) + "…"` drew limit + 1 characters. A
+    /// limit of 1 keeps the first character, since a lone "…" says nothing.
+    /// `nil` or a non-positive limit means none; the decoder maps
+    /// `max_chars = 0` to nil and rejects negatives.
     public static func truncate(_ text: String, to limit: Int?) -> String {
         guard let limit, limit > 0, text.count > limit else { return text }
-        return String(text.prefix(limit)) + "…"
+        if limit == 1 { return String(text.prefix(1)) }
+        return String(text.prefix(limit - 1)) + "…"
     }
 }

@@ -11,6 +11,7 @@ let allSuites: [Suite] =
     + regressionSuites
     + renderSuites
     + stabilitySuites
+    + coreRegressionSuites
 
 let filter = CommandLine.arguments.dropFirst().first
 exit(TestRunner.run(allSuites, filter: filter))

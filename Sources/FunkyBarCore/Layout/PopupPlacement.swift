@@ -6,7 +6,11 @@ public enum PopupPlacement {
         size: CGSize, anchor: CGRect, screen: CGRect,
         edge: BarEdge, alignment: Position = .left, gap: CGFloat = 4
     ) -> CGRect {
-        let bounds = screen.insetBy(dx: gap, dy: gap)
+        // insetBy returns CGRect.null (infinite origin) once the screen is
+        // narrower than 2 * gap, and the frame came back infinite. Shrink the
+        // gap instead.
+        let screen = screen.standardized
+        let bounds = screen.insetBy(dx: min(gap, screen.width / 2), dy: min(gap, screen.height / 2))
         let width = min(max(1, size.width), max(1, bounds.width))
         let height = min(max(1, size.height), max(1, bounds.height))
         let x: CGFloat
