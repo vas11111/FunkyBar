@@ -42,6 +42,7 @@ import ImageIO
         let screen: CGRect
         let barConfig: BarConfig
         let contentsScale: CGFloat
+        let uiScale: CGFloat
     }
     private var applied: Inputs?
 
@@ -106,13 +107,19 @@ import ImageIO
         anchor: CGRect,
         screen: NSScreen,
         barConfig: BarConfig,
-        contentsScale: CGFloat
+        contentsScale: CGFloat,
+        uiScale: CGFloat = 1
     ) -> Bool {
         let inputs = Inputs(rows: newRows, spec: spec, defaults: defaults, anchor: anchor,
                             screen: screen.visibleFrame, barConfig: barConfig,
-                            contentsScale: contentsScale)
+                            contentsScale: contentsScale, uiScale: uiScale)
         guard inputs != applied else { return false }
         applied = inputs
+        // A popup on a scaled display is laid out at the larger size directly,
+        // rather than transformed as the bar is: its root clips, rounds its
+        // corners and scrolls, and all of that is simpler in real points.
+        let defaults = defaults.scaled(by: Double(uiScale))
+        let spec = spec.scaled(by: Double(uiScale))
 
         let newRows = newRows.isEmpty
             ? [PopupRow(id: "empty", label: "No data available")] : newRows
@@ -120,7 +127,7 @@ import ImageIO
         let labelFont = defaults.label.font
         let iconPadding = defaults.icon.padding
         let labelPadding = defaults.label.padding
-        let rowHeight = max(20, max(iconFont.size, labelFont.size) + 10)
+        let rowHeight = max(20 * uiScale, max(iconFont.size, labelFont.size) + 10 * uiScale)
         let insets = spec.style.padding
 
         // Two columns: icons left-aligned, labels aligned to the widest icon,
@@ -326,6 +333,7 @@ import ImageIO
     }
 
     @_spi(Testing) public var rowLayerCount: Int { rowLayers.count }
+    @_spi(Testing) public var frame: CGRect { panel.frame }
 
     /// Puts the popup in the visible state without ordering the panel in, so
     /// a test can exercise `hide` without putting a window on screen.
@@ -371,5 +379,47 @@ import ImageIO
     /// pixel row of a screen as `maxY`, which a half-open `contains` misses.
     func contains(screenPoint: CGPoint) -> Bool {
         isVisible && panel.frame.containsPointer(screenPoint)
+    }
+}
+
+// MARK: - Scaling
+
+// Only what a popup reads: its fonts, paddings, corner and border. A popup
+// does not draw item backgrounds, images or shadows.
+
+private extension Insets {
+    func scaled(by factor: Double) -> Insets {
+        Insets(top: top * factor, leading: leading * factor,
+               bottom: bottom * factor, trailing: trailing * factor)
+    }
+}
+
+private extension TextSpec {
+    func scaled(by factor: Double) -> TextSpec {
+        var copy = self
+        copy.font.size *= factor
+        copy.padding = padding.scaled(by: factor)
+        return copy
+    }
+}
+
+private extension DefaultsConfig {
+    func scaled(by factor: Double) -> DefaultsConfig {
+        guard factor != 1 else { return self }
+        var copy = self
+        copy.icon = icon.scaled(by: factor)
+        copy.label = label.scaled(by: factor)
+        return copy
+    }
+}
+
+private extension PopupSpec {
+    func scaled(by factor: Double) -> PopupSpec {
+        guard factor != 1 else { return self }
+        var copy = self
+        copy.style.padding = style.padding.scaled(by: factor)
+        copy.style.borderWidth = style.borderWidth * factor
+        copy.style.corner.radius = style.corner.radius * factor
+        return copy
     }
 }

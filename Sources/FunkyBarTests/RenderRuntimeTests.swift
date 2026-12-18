@@ -178,10 +178,10 @@ private final class PopupBench {
     }
 
     @discardableResult
-    func apply(_ rows: [PopupRow], anchor: CGRect? = nil) -> Bool {
+    func apply(_ rows: [PopupRow], anchor: CGRect? = nil, uiScale: CGFloat = 1) -> Bool {
         popup.apply(rows: rows, spec: PopupSpec(), defaults: config.defaults,
                     anchor: anchor ?? self.anchor, screen: screen, barConfig: config.bar,
-                    contentsScale: 2)
+                    contentsScale: 2, uiScale: uiScale)
     }
 }
 
@@ -408,4 +408,94 @@ let hoverPopupTests = Suite("Hover popups") { s in
     }
 }
 
-let renderRuntimeSuites: [Suite] = [renderCostTests, renderReloadTests, hoverPopupTests]
+let displayScaleTests = Suite("Per-display scale") { s in
+    s.test("rules decode, and the first match wins") { t in
+        let outcome = ConfigDecoder.decode(try TOMLParser.parse("""
+        [bar]
+        height = 30
+        [[bar.display_scale]]
+        match = "studio display"
+        scale = 1.5
+        [[bar.display_scale]]
+        match = 2
+        scale = 1.25
+        [[bar.display_scale]]
+        match = "main"
+        scale = 0.75
+        """))
+        t.expectEqual(outcome.diagnostics.items.map(\.message), [])
+        let bar = outcome.config.bar
+        t.expectEqual(bar.displayScales, [
+            DisplayScale(match: .name("studio display"), scale: 1.5),
+            DisplayScale(match: .index(2), scale: 1.25),
+            DisplayScale(match: .main, scale: 0.75),
+        ])
+        // Name match is a case-insensitive substring.
+        t.expectEqual(bar.scale(forDisplayNamed: "Apple Studio Display", index: 2, isMain: true), 1.5)
+        t.expectEqual(bar.scale(forDisplayNamed: "Built-in", index: 2, isMain: false), 1.25)
+        t.expectEqual(bar.scale(forDisplayNamed: "Built-in", index: 1, isMain: true), 0.75)
+        t.expectEqual(bar.scale(forDisplayNamed: "Built-in", index: 3, isMain: false), 1)
+        t.expectEqual(BarConfig().scale(forDisplayNamed: "x", index: 1, isMain: true), 1)
+        // "2" as a string counts as an index, like bar.displays.
+        let quoted = ConfigDecoder.decode(try TOMLParser.parse(
+            "[[bar.display_scale]]\nmatch = \"2\"\nscale = 2\n"))
+        t.expectEqual(quoted.config.bar.displayScales.first?.match, .index(2))
+    }
+
+    s.test("an unusable rule warns and the bar keeps its size") { t in
+        let outcome = ConfigDecoder.decode(try TOMLParser.parse("""
+        [[bar.display_scale]]
+        scale = 2
+        [[bar.display_scale]]
+        match = "x"
+        [[bar.display_scale]]
+        match = 0
+        scale = 2
+        [[bar.display_scale]]
+        match = "y"
+        scale = 9
+        [[bar.display_scale]]
+        match = "z"
+        scale = 1.2
+        sclae = 1
+        """))
+        t.expectEqual(outcome.diagnostics.errors.map(\.message), [])
+        t.expectEqual(outcome.diagnostics.warnings.count, 5, "\(outcome.diagnostics.warnings.map(\.message))")
+        // The out-of-range rule is clamped rather than dropped.
+        t.expectEqual(outcome.config.bar.displayScales, [
+            DisplayScale(match: .name("y"), scale: 4),
+            DisplayScale(match: .name("z"), scale: 1.2),
+        ])
+    }
+
+    s.test("the bar's layers grow from its corner and scale 1 is unchanged") { t in
+        let config = try benchConfig()
+        let result = MainActor.assumeIsolated { () -> [CGRect] in
+            let bench = Bench(config: config, displays: 2)
+            bench.tick(time: "12:00")
+            bench.trees[1].setUIScale(1.5)
+            return bench.trees.map { $0.root.sublayers?.first?.frame ?? .null }
+        }
+        let layout = LayoutEngine.layout(
+            nodes: ConfigResolver.resolve(config, inputs: { var i = ConfigResolver.Inputs(); i.values["clock"] = ["time": "12:00"]; return i }()),
+            bar: config.bar, width: 1500, measuring: ShapedTextCache())
+        t.expectEqual(result[0], layout.bounds)
+        t.expectEqual(result[1], CGRect(x: 0, y: 0, width: layout.bounds.width * 1.5,
+                                        height: layout.bounds.height * 1.5))
+    }
+
+    s.test("a popup on a scaled display is laid out larger") { t in
+        let config = try benchConfig()
+        let frames = MainActor.assumeIsolated { () -> [CGRect]? in
+            guard let one = PopupBench(config: config), let two = PopupBench(config: config) else { return nil }
+            one.apply(popupRows(3))
+            two.apply(popupRows(3), uiScale: 2)
+            return [one.popup.frame, two.popup.frame]
+        }
+        guard let frames else { return t.fail("no screen") }
+        t.expectEqual(frames[1].height, frames[0].height * 2)
+        t.expect(abs(frames[1].width - frames[0].width * 2) <= 4, "\(frames)")
+    }
+}
+
+let renderRuntimeSuites: [Suite] = [renderCostTests, renderReloadTests, hoverPopupTests, displayScaleTests]

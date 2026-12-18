@@ -35,16 +35,32 @@ final class BarDisplay {
     private(set) var screen: NSScreen
     private(set) var lastLayout: BarLayout?
 
+    /// `[[bar.display_scale]]` for this display; 1 when no rule matches.
+    private(set) var scale: CGFloat
+
     init(screen: NSScreen, config: BarConfig, shapes: ShapedTextCache, images: ImageCache) {
         self.screen = screen
-        let frame = BarDisplay.frame(for: screen, config: config)
+        scale = BarDisplay.uiScale(for: screen, config: config)
+        let frame = BarDisplay.frame(for: screen, config: config, scale: scale)
 
         panel = BarPanel(frame: frame, config: config)
         view = BarView(frame: CGRect(origin: .zero, size: frame.size))
         panel.contentView = view
 
         tree = BarLayerTree(root: view.layer!, shapes: shapes, images: images)
-        tree.setContentsScale(BarDisplay.renderScale(for: screen))
+        tree.setUIScale(scale)
+        tree.setContentsScale(BarDisplay.renderScale(for: screen) * scale)
+    }
+
+    /// The configured scale for a screen. "main" is the display with the menu
+    /// bar, `NSScreen.screens.first`; `NSScreen.main` follows keyboard focus,
+    /// which would resize the bar as focus moved between displays.
+    static func uiScale(for screen: NSScreen, config: BarConfig) -> CGFloat {
+        guard !config.displayScales.isEmpty else { return 1 }
+        let screens = NSScreen.screens
+        let index = (screens.firstIndex(of: screen) ?? -1) + 1
+        return CGFloat(config.scale(forDisplayNamed: screen.localizedName, index: index,
+                                    isMain: screens.first == screen))
     }
 
     /// sketchybar calls SLSSetWindowResolution(window, 2.0) on every window
@@ -55,10 +71,13 @@ final class BarDisplay {
         max(2, screen.backingScaleFactor)
     }
 
-    static func frame(for screen: NSScreen, config: BarConfig) -> CGRect {
+    /// The panel's frame. Height, margin and offset are in layout points, so
+    /// they grow with the display's scale; the width still spans the screen.
+    static func frame(for screen: NSScreen, config: BarConfig, scale: CGFloat = 1) -> CGRect {
         let visible = screen.frame
-        let width = max(1, visible.width - config.margin.horizontal)
-        let x = visible.minX + config.margin.leading + config.offset.x
+        let width = max(1, visible.width - config.margin.horizontal * scale)
+        let x = visible.minX + config.margin.leading * scale + config.offset.x * scale
+        let height = config.height * scale
 
         // The offset moves the bar, not its contents. sketchybar's windows sit
         // at screen y=4 with y_offset=4, so a positive offset pushes a top bar
@@ -68,16 +87,18 @@ final class BarDisplay {
         let y: CGFloat
         switch config.edge {
         case .top:
-            y = visible.maxY - config.height - config.margin.top - config.offset.y
+            y = visible.maxY - height - (config.margin.top + config.offset.y) * scale
         case .bottom:
-            y = visible.minY + config.margin.bottom + config.offset.y
+            y = visible.minY + (config.margin.bottom + config.offset.y) * scale
         }
 
-        return CGRect(x: x, y: y, width: width, height: config.height)
+        return CGRect(x: x, y: y, width: width, height: height)
     }
 
     func reposition(config: BarConfig) {
-        let frame = BarDisplay.frame(for: screen, config: config)
+        scale = BarDisplay.uiScale(for: screen, config: config)
+        tree.setUIScale(scale)
+        let frame = BarDisplay.frame(for: screen, config: config, scale: scale)
         if panel.frame != frame {
             panel.setFrame(frame, display: false)
         }
@@ -86,7 +107,7 @@ final class BarDisplay {
         let viewFrame = CGRect(origin: .zero, size: frame.size)
         if view.frame != viewFrame { view.frame = viewFrame }
         panel.apply(config)
-        tree.setContentsScale(BarDisplay.renderScale(for: screen))
+        tree.setContentsScale(BarDisplay.renderScale(for: screen) * scale)
     }
 
     func update(screen: NSScreen) {
@@ -98,7 +119,7 @@ final class BarDisplay {
         let result = LayoutEngine.layout(
             nodes: nodes,
             bar: config,
-            width: panel.frame.width,
+            width: panel.frame.width / scale,
             measuring: measuring
         )
         lastLayout = result
@@ -107,9 +128,9 @@ final class BarDisplay {
 
     func invalidateImages() { tree.forgetAppliedImages() }
 
-    /// The topmost item under a point, or nil.
+    /// The topmost item under a point in panel coordinates, or nil.
     func hitTest(_ point: CGPoint) -> String? {
-        lastLayout?.hitTest(point)
+        lastLayout?.hitTest(CGPoint(x: point.x / scale, y: point.y / scale))
     }
 
     func show() {
@@ -462,11 +483,12 @@ public final class BarController {
 
         // The anchor is the item's pill in screen coordinates.
         let box = frame.background == .zero ? frame.frame : frame.background
+        let scale = display.scale
         let anchor = CGRect(
-            x: display.panel.frame.minX + box.minX,
-            y: display.panel.frame.minY + box.minY,
-            width: box.width,
-            height: box.height
+            x: display.panel.frame.minX + box.minX * scale,
+            y: display.panel.frame.minY + box.minY * scale,
+            width: box.width * scale,
+            height: box.height * scale
         )
 
         let templateID = config.item(withID: itemID).flatMap { item in
@@ -479,7 +501,8 @@ public final class BarController {
             anchor: anchor,
             screen: display.screen,
             barConfig: self.config,
-            contentsScale: BarDisplay.renderScale(for: display.screen)
+            contentsScale: BarDisplay.renderScale(for: display.screen),
+            uiScale: scale
         )
         return true
     }

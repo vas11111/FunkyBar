@@ -19,6 +19,15 @@ displays = "all"
 sticky   = true
 topmost  = "window"
 
+# Draw the bar larger or smaller on one display: height, text, icons, spacing
+# and popups all scale together. `match` is part of the display's name as
+# System Settings shows it, "main" (the display with the menu bar), or a
+# number counted as `displays` counts. The first rule that matches wins.
+#
+#     [[bar.display_scale]]
+#     match = "Studio Display"
+#     scale = 1.25
+
 # ==============================================================================
 # Theme: Cursor Dark (#141414) with a warm amber accent
 # ==============================================================================

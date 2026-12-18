@@ -93,16 +93,42 @@ import ImageIO
         self.root = root
         self.shapes = shapes
         self.images = images
+        barBackground.anchorPoint = .zero
+        barBackground.position = .zero
         root.addSublayer(barBackground)
         // Three flat containers rather than nesting: group backgrounds must sit
         // under every item, and z-order is then a property of the container
         // rather than of insertion order.
         for container in [groupBackgrounds, itemBackgrounds, textLayer] {
-            container.frame = root.bounds
+            container.anchorPoint = .zero
+            container.position = .zero
+            container.bounds = CGRect(origin: .zero, size: root.bounds.size)
             container.masksToBounds = false
             container.actions = ["position": NSNull(), "bounds": NSNull(), "sublayers": NSNull()]
             root.addSublayer(container)
         }
+    }
+
+    /// How much larger than its layout this display draws the bar.
+    ///
+    /// Applied as a transform on the four top-level layers rather than by
+    /// scaling every length in the config: layout, hit testing and the diffed
+    /// apply all stay in layout points, and only the edges convert. Each is
+    /// anchored at its origin so the scale grows the bar from its corner.
+    /// The caller raises the contents scale by the same factor, so text and
+    /// images are rasterised for the size they appear at, not stretched.
+    private(set) var uiScale: CGFloat = 1
+
+    @_spi(Testing) public func setUIScale(_ newScale: CGFloat) {
+        guard newScale != uiScale else { return }
+        uiScale = newScale
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let transform = CATransform3DMakeScale(newScale, newScale, 1)
+        for layer in [barBackground, groupBackgrounds, itemBackgrounds, textLayer] {
+            layer.transform = transform
+        }
+        CATransaction.commit()
     }
 
     func setContentsScale(_ newScale: CGFloat) {
@@ -126,7 +152,10 @@ import ImageIO
         // Implicit animations on a status bar read as lag, not polish.
         CATransaction.setDisableActions(true)
 
-        if barBackground.frame != layout.bounds { barBackground.frame = layout.bounds }
+        // bounds, not frame: frame is undefined under a non-identity transform.
+        let barBounds = CGRect(origin: .zero, size: layout.bounds.size)
+        if barBackground.bounds != barBounds { barBackground.bounds = barBounds }
+        if barBackground.position != layout.bounds.origin { barBackground.position = layout.bounds.origin }
         if barBackground.contentsScale != scale { barBackground.contentsScale = scale }
         let barColor = config.color.cgColor
         if barBackground.backgroundColor != barColor { barBackground.backgroundColor = barColor }

@@ -67,6 +67,7 @@ public enum ConfigDecoder {
         "height", "edge", "position", "axis", "offset", "margin", "padding", "color",
         "corner_radius", "corner", "border_color", "border_width", "blur_radius",
         "displays", "sticky", "topmost", "show_in_fullscreen", "hover", "font_smoothing",
+        "display_scale",
     ]
 
     /// Options the schema accepts but no layer acts on yet.
@@ -125,7 +126,60 @@ public enum ConfigDecoder {
             if let delay = hover.duration("activation_delay") { bar.hoverActivationDelay = delay }
         }
 
+        bar.displayScales = reader.children("display_scale").compactMap(decodeDisplayScale)
+
         return bar
+    }
+
+    /// One `[[bar.display_scale]]` rule. A rule that cannot be used is skipped
+    /// with a warning, so the bar still comes up at its normal size.
+    private static func decodeDisplayScale(_ reader: ConfigReader) -> DisplayScale? {
+        reader.warnUnknownKeys(["match", "scale"])
+        let match: DisplayMatch
+        switch reader.table["match"]?.value {
+        case .string(let text)?:
+            let trimmed = text.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                reader.sink.warn("'\(reader.path).match' is empty, so the rule is skipped",
+                                 at: reader.table["match"]?.location ?? reader.location,
+                                 hint: "use part of the display's name, \"main\", or a number like 2")
+                return nil
+            }
+            switch trimmed.lowercased() {
+            case "main", "primary": match = .main
+            default: match = Int(trimmed).map { .index($0) } ?? .name(trimmed)
+            }
+        case .integer(let index)?:
+            match = .index(index)
+        case nil:
+            reader.sink.warn("'\(reader.path)' has no 'match', so the rule is skipped",
+                             at: reader.location,
+                             hint: "use part of the display's name, \"main\", or a number like 2")
+            return nil
+        default:
+            _ = reader.string("match") // reports the type mismatch
+            return nil
+        }
+        if case .index(let index) = match, index < 1 {
+            reader.sink.warn("'\(reader.path).match' counts displays from 1, got \(index), so the rule is skipped",
+                             at: reader.table["match"]?.location ?? reader.location)
+            return nil
+        }
+        guard reader.has("scale") else {
+            reader.sink.warn("'\(reader.path)' has no 'scale', so the rule is skipped", at: reader.location,
+                             hint: "for example scale = 1.25")
+            return nil
+        }
+        guard var scale = reader.double("scale") else { return nil }
+        let range = DisplayScale.range
+        if !range.contains(scale) {
+            let clamped = min(max(scale, range.lowerBound), range.upperBound)
+            reader.sink.warn("'\(reader.path).scale' must be between \(range.lowerBound) and \(range.upperBound), got \(scale)",
+                             at: reader.table["scale"]?.location ?? reader.location,
+                             hint: "using \(clamped)")
+            scale = clamped
+        }
+        return DisplayScale(match: match, scale: scale)
     }
 
     // MARK: - Defaults

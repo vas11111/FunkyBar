@@ -30,6 +30,31 @@ public enum DisplaySelector: Equatable, Hashable, Sendable {
     }
 }
 
+/// Picks one display for a per-display setting.
+public enum DisplayMatch: Equatable, Hashable, Sendable {
+    /// The display with the menu bar (the first in System Settings), not the
+    /// focused one: a setting must not move as focus does.
+    case main
+    /// 1-based, counted as `bar.displays` counts.
+    case index(Int)
+    /// Case-insensitive substring of the display's name as macOS reports it.
+    case name(String)
+}
+
+/// Draws the bar, its items and its popups larger or smaller on one display.
+public struct DisplayScale: Equatable, Hashable, Sendable {
+    public var match: DisplayMatch
+    public var scale: Double
+
+    public init(match: DisplayMatch, scale: Double) {
+        self.match = match
+        self.scale = scale
+    }
+
+    /// Accepted range; outside it text is unreadable or the bar fills the screen.
+    public static let range: ClosedRange<Double> = 0.5 ... 4
+}
+
 public struct BarConfig: Equatable, Sendable {
     public var height: Double = 36
     public var edge: BarEdge = .top
@@ -55,8 +80,26 @@ public struct BarConfig: Equatable, Sendable {
     public var fontSmoothing: Bool = false
     /// Upstream issue #774: guard against brushing the screen edge by accident.
     public var hoverActivationDelay: Double = 0
+    /// Per-display size, from `[[bar.display_scale]]`. The first rule that
+    /// matches a display wins; a display no rule matches is drawn at 1.
+    public var displayScales: [DisplayScale] = []
 
     public init() {}
+
+    /// The scale for a display. `index` is 1-based; `isMain` means the
+    /// display with the menu bar.
+    public func scale(forDisplayNamed name: String, index: Int, isMain: Bool) -> Double {
+        for rule in displayScales {
+            switch rule.match {
+            case .main where isMain: return rule.scale
+            case .index(let wanted) where wanted == index: return rule.scale
+            case .name(let part) where name.range(of: part, options: [.caseInsensitive]) != nil:
+                return rule.scale
+            default: continue
+            }
+        }
+        return 1
+    }
 }
 
 // MARK: - Visual specs
