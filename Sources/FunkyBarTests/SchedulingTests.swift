@@ -210,6 +210,61 @@ let schedulingSuites: [Suite] = [
         }
     },
 
+    Suite("Push provider scheduling") { s in
+        s.test("without a state file it is event-only; with one it keeps a floor") { t in
+            let policies = try MainActor.assumeIsolated {
+                let bare = PushProvider(.init(itemID: "a", options: TOMLTable(), interval: nil))
+                let explicit = PushProvider(.init(itemID: "b", options: TOMLTable(), interval: 30))
+                let seeded = PushProvider(.init(itemID: "c", options: try TOMLParser.parse("seed_file = '/x'"),
+                                                interval: nil))
+                return [bare.policy, explicit.policy, seeded.policy]
+            }
+            t.expectEqual(policies, [.event, .event, .interval(seconds: 10)])
+        }
+
+        s.test("a pushed value survives a re-read of an unchanged state file") { t in
+            try withDirectory { directory in
+                let file = directory.appendingPathComponent("state")
+                try "ON".write(to: file, atomically: true, encoding: .utf8)
+                let options = try TOMLParser.parse("seed_file = '\(file.path)'")
+                let values = try MainActor.assumeIsolated {
+                    let recorder = Recorder()
+                    let provider = PushProvider(.init(itemID: "status", options: options, interval: nil))
+                    provider.start { recorder.updates.append($0) }
+                    defer { provider.stop() }
+                    let seeded = provider.refresh()?.values["value"]
+                    provider.accept(values: ["value": "PUSHED"], forItem: nil)
+                    let pushed = recorder.updates.last?.values["value"]
+                    let afterTick = provider.refresh()?.values["value"]
+                    try "OFF".write(to: file, atomically: true, encoding: .utf8)
+                    let afterWrite = provider.refresh()?.values["value"]
+                    return [seeded, pushed, afterTick, afterWrite]
+                }
+                t.expectEqual(values, ["ON", "PUSHED", "PUSHED", "OFF"])
+            }
+        }
+
+        s.test("a watched write emits once with the new contents") { t in
+            try withDirectory { directory in
+                let file = directory.appendingPathComponent("state")
+                try "one".write(to: file, atomically: true, encoding: .utf8)
+                let options = try TOMLParser.parse("seed_file = '\(file.path)'")
+                let result = try MainActor.assumeIsolated {
+                    let recorder = Recorder()
+                    let provider = PushProvider(.init(itemID: "status", options: options, interval: nil))
+                    provider.start { recorder.updates.append($0) }
+                    defer { provider.stop() }
+                    _ = provider.refresh()
+                    try "two".write(to: file, atomically: true, encoding: .utf8)
+                    _ = spin(until: { !recorder.updates.isEmpty })
+                    spin(for: 0.2)
+                    return recorder.updates.map { $0.values["value"] ?? "" }
+                }
+                t.expectEqual(result, ["two"])
+            }
+        }
+    },
+
     Suite("File watcher re-arming") { s in
         s.test("sibling churn neither reports nor re-opens the watch") { t in
             try withDirectory { directory in

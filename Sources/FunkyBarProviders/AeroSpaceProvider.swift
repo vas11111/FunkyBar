@@ -282,13 +282,19 @@ public final class PushProvider: Provider {
     private var values: [String: String] = [:]
     private var perItem: [String: [String: String]] = [:]
     private var watcher: FileWatcher?
+    /// Contents last applied from the state file. Re-applying identical
+    /// contents would overwrite a value pushed over IPC since then.
+    private var lastSeedText: String?
 
     public init(_ context: ProviderContext) {
         itemID = context.itemID
-        // Event-driven, with a slow floor so a missed write self-corrects.
-        policy = .interval(seconds: context.interval ?? 10)
         channel = context.string("channel") ?? context.itemID
         seedFile = context.string("seed_file").map { ($0 as NSString).expandingTildeInPath }
+        // With a state file: watched, with a slow re-read so a missed write
+        // self-corrects. Without one there is nothing to re-read, and a timer
+        // would only hand back cached values while pinning the shared wheel
+        // to waking every 10s.
+        policy = seedFile == nil ? .event : .interval(seconds: context.interval ?? 10)
         seedSeparator = context.string("seed_separator")
         seedKeys = context.strings("seed_keys") ?? []
         seedField = context.string("seed_field") ?? "value"
@@ -336,13 +342,14 @@ public final class PushProvider: Provider {
 
     public func start(emit: @escaping @MainActor (ProviderUpdate) -> Void) {
         self.emit = emit
-        seed()
+        // No read here: the runtime calls refresh() right after start().
 
         guard let seedFile else { return }
         let watcher = FileWatcher(path: seedFile) { [weak self] in
-            guard let self else { return }
-            self.seed()
-            if let update = self.refresh() { self.emit?(update) }
+            // refresh() reads the file; reading it here as well was a second
+            // read of the same bytes on every change.
+            guard let self, let update = self.refresh() else { return }
+            self.emit?(update)
         }
         watcher.start()
         self.watcher = watcher
@@ -366,6 +373,8 @@ public final class PushProvider: Provider {
         else { return }
 
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text != lastSeedText else { return }
+        lastSeedText = text
 
         guard !seedKeys.isEmpty else {
             values["state"] = text
@@ -404,15 +413,19 @@ public final class PushProvider: Provider {
         } else {
             values.merge(newValues) { _, new in new }
         }
-        if let update = refresh() {
-            emit?(update)
-        }
+        // Emit the merged state without touching the file. Re-reading here
+        // put the file's value straight back over the one just pushed.
+        emit?(snapshot())
     }
 
     public func refresh() -> ProviderUpdate? {
         // Re-read on every tick: this is the safety net for a write whose
-        // event never arrived.
+        // event never arrived. Unchanged contents are not re-applied.
         seed()
-        return ProviderUpdate(itemID: itemID, values: values, expansion: nil, perItem: perItem)
+        return snapshot()
+    }
+
+    private func snapshot() -> ProviderUpdate {
+        ProviderUpdate(itemID: itemID, values: values, expansion: nil, perItem: perItem)
     }
 }
