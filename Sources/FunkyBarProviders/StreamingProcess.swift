@@ -379,6 +379,11 @@ public final class FileWatcher: @unchecked Sendable {
     /// and tests: an event that changed nothing must not move it.
     public var armCount: Int { queue.sync { arms } }
 
+    /// Whether any vnode is held open, so a change can be reported at all.
+    /// False only when every candidate failed to open, such as a directory
+    /// without read permission.
+    public var isArmed: Bool { queue.sync { running && !sources.isEmpty } }
+
     public func start() {
         queue.sync {
             guard !running else { return }

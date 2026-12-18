@@ -279,8 +279,22 @@ public final class PushProvider: Provider {
     public static let kind = "push"
 
     public let itemID: String
-    public let policy: UpdatePolicy
     public let channel: String
+
+    /// Event-only whenever the state file is watched: a write lands through
+    /// the watcher, so a timer would only re-read unchanged bytes while
+    /// pinning the shared wheel awake. Polls only when the watch could not be
+    /// opened at all (an unreadable directory), so the item still moves.
+    ///
+    /// Read by the runtime after `start()`, which is when the watch is known
+    /// to have armed or not. Before that a provider with a state file reports
+    /// the poll, the safe answer.
+    public var policy: UpdatePolicy {
+        guard seedFile != nil, !watchArmed else { return .event }
+        return .interval(seconds: pollInterval)
+    }
+    private let pollInterval: Double
+    private var watchArmed = false
 
     private let seedFile: String?
     private let seedSeparator: String?
@@ -301,11 +315,7 @@ public final class PushProvider: Provider {
         itemID = context.itemID
         channel = context.string("channel") ?? context.itemID
         seedFile = context.string("seed_file").map { ($0 as NSString).expandingTildeInPath }
-        // With a state file: watched, with a slow re-read so a missed write
-        // self-corrects. Without one there is nothing to re-read, and a timer
-        // would only hand back cached values while pinning the shared wheel
-        // to waking every 10s.
-        policy = seedFile == nil ? .event : .interval(seconds: context.interval ?? 10)
+        pollInterval = context.interval ?? 10
         seedSeparator = context.string("seed_separator")
         seedKeys = context.strings("seed_keys") ?? []
         seedField = context.string("seed_field") ?? "value"
@@ -364,11 +374,13 @@ public final class PushProvider: Provider {
         }
         watcher.start()
         self.watcher = watcher
+        watchArmed = watcher.isArmed
     }
 
     public func stop() {
         watcher?.stop()
         watcher = nil
+        watchArmed = false
         emit = nil
     }
 

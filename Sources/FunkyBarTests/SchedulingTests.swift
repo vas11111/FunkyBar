@@ -211,15 +211,31 @@ let schedulingSuites: [Suite] = [
     },
 
     Suite("Push provider scheduling") { s in
-        s.test("without a state file it is event-only; with one it keeps a floor") { t in
-            let policies = try MainActor.assumeIsolated {
-                let bare = PushProvider(.init(itemID: "a", options: TOMLTable(), interval: nil))
-                let explicit = PushProvider(.init(itemID: "b", options: TOMLTable(), interval: 30))
-                let seeded = PushProvider(.init(itemID: "c", options: try TOMLParser.parse("seed_file = '/x'"),
-                                                interval: nil))
-                return [bare.policy, explicit.policy, seeded.policy]
+        s.test("it is event-only unless the state file cannot be watched") { t in
+            try withDirectory { directory in
+                let watched = directory.appendingPathComponent("state").path
+                // O_EVTONLY needs read permission, so nothing here can arm.
+                let locked = directory.appendingPathComponent("locked")
+                try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: false)
+                try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
+                defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path) }
+
+                let policies = try MainActor.assumeIsolated {
+                    let make = { (id: String, file: String?, interval: Double?) throws -> PushProvider in
+                        let options = try file.map { try TOMLParser.parse("seed_file = '\($0)'") } ?? TOMLTable()
+                        return PushProvider(.init(itemID: id, options: options, interval: interval))
+                    }
+                    let bare = try make("a", nil, nil)
+                    let explicit = try make("b", nil, 30)
+                    let seeded = try make("c", watched, nil)
+                    let unwatchable = try make("d", locked.appendingPathComponent("state").path, 5)
+                    let beforeStart = seeded.policy
+                    for provider in [bare, explicit, seeded, unwatchable] { provider.start { _ in } }
+                    defer { for provider in [bare, explicit, seeded, unwatchable] { provider.stop() } }
+                    return [beforeStart, bare.policy, explicit.policy, seeded.policy, unwatchable.policy]
+                }
+                t.expectEqual(policies, [.interval(seconds: 10), .event, .event, .event, .interval(seconds: 5)])
             }
-            t.expectEqual(policies, [.event, .event, .interval(seconds: 10)])
         }
 
         s.test("a pushed value survives a re-read of an unchanged state file") { t in
