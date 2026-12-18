@@ -244,14 +244,21 @@ final class BarRuntime {
         if Self.traceEvents {
             FileHandle.standardError.write(Data("event: \(event.itemID) \(event.kind)\n".utf8))
         }
-        // A popup with trigger = "hover" opens on enter. Without this the
-        // option decoded fine and then did nothing.
-        if case .hoverEnter = event.kind {
+        // A popup with trigger = "hover" opens on enter and closes a moment
+        // after the pointer leaves both the item and the popup. The controller
+        // decides the close; it ignores exits from items without one.
+        switch event.kind {
+        case .hoverEnter:
             if let item = config.item(withID: event.itemID),
                item.popup?.trigger == .hover {
-                controller.togglePopup(for: event.itemID, config: config, on: event.displayID)
+                controller.hoverEntered(event.itemID, config: config, on: event.displayID)
             }
             return
+        case .hoverExit:
+            controller.hoverExited(event.itemID)
+            return
+        case .click, .scroll:
+            break
         }
 
         guard case .click(let button) = event.kind else { return }

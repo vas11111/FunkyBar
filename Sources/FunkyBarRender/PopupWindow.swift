@@ -41,6 +41,9 @@ final class PopupWindow {
     var onRowClick: ((String, PopupRow) -> Void)?
     /// Reports the mouse leaving the popup, for `mouse_exit` dismissal.
     var onMouseExit: (() -> Void)?
+    /// Reports the pointer moving inside the popup, so a hover popup's
+    /// pending close can be cancelled when the pointer reaches it.
+    var onMouseInside: (() -> Void)?
 
     init(itemID: String, config: BarConfig) {
         self.itemID = itemID
@@ -64,8 +67,7 @@ final class PopupWindow {
             self.onRowClick?(self.itemID, hit.row)
         }
         view.onMouseMoved = { [weak self] point in
-            guard point == nil else { return }
-            self?.onMouseExit?()
+            if point == nil { self?.onMouseExit?() } else { self?.onMouseInside?() }
         }
         view.onScroll = { [weak self] _, delta, precise in
             guard let self else { return }
@@ -298,7 +300,10 @@ final class PopupWindow {
     }
 
     /// True when the point, in screen coordinates, is inside the popup.
+    ///
+    /// Inclusive at the top edge: `NSEvent.mouseLocation` reports the topmost
+    /// pixel row of a screen as `maxY`, which a half-open `contains` misses.
     func contains(screenPoint: CGPoint) -> Bool {
-        isVisible && panel.frame.contains(screenPoint)
+        isVisible && panel.frame.containsPointer(screenPoint)
     }
 }

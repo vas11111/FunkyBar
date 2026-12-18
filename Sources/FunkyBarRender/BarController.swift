@@ -138,6 +138,11 @@ public final class BarController {
     private var outsideClickMonitor: Any?
     private var pointerMonitor: Any?
     private var popupTimeout: DispatchWorkItem?
+    private var hoverPopup = HoverPopupState()
+    private var hoverCloseWork: DispatchWorkItem?
+    /// How long a hover popup survives the pointer leaving it or its item, so
+    /// crossing the gap between the two does not close it.
+    public var hoverCloseGrace: TimeInterval = 0.3
 
     /// Fired when a popup row with an action is clicked.
     public var onPopupAction: ((String, String) -> Void)?
@@ -179,13 +184,15 @@ public final class BarController {
         var hitDisplay: CGDirectDisplayID?
 
         for (id, display) in displays {
-            guard display.panel.frame.contains(screenPoint) else {
+            guard display.panel.frame.containsPointer(screenPoint) else {
                 display.panel.ignoresMouseEvents = true
                 continue
             }
+            // The layout's hit test is half-open, and the pointer at the very
+            // top of a screen reports y == maxY, so pull it inside.
             let local = CGPoint(
                 x: screenPoint.x - display.panel.frame.minX,
-                y: screenPoint.y - display.panel.frame.minY
+                y: min(screenPoint.y - display.panel.frame.minY, display.panel.frame.height.nextDown)
             )
             let item = display.hitTest(local)
             // Interactive only over an item; everywhere else the pointer falls
@@ -262,6 +269,8 @@ public final class BarController {
         hoveredDisplay = nil
         hoverWork?.cancel()
         hoverWork = nil
+        cancelHoverClose()
+        hoverPopup = HoverPopupState()
     }
 
     // MARK: - Popups
@@ -272,6 +281,53 @@ public final class BarController {
         } else {
             openPopup(itemID, config: config, on: displayID)
         }
+    }
+
+    // MARK: Hover popups
+
+    /// The pointer settled on an item whose popup opens on hover.
+    ///
+    /// Opens, never toggles. Toggling closed the popup when the pointer came
+    /// back to the item, and nothing closed it when the pointer simply left,
+    /// since the default dismissal is a click outside.
+    public func hoverEntered(_ itemID: String, config: Config, on displayID: CGDirectDisplayID = 0) {
+        cancelHoverClose()
+        let isOpen = popups[itemID]?.isVisible == true
+        guard hoverPopup.enter(itemID, isOpen: isOpen) else { return }
+        openPopup(itemID, config: config, on: displayID)
+        // Opening can fail (no layout yet, suspended); do not remember a
+        // popup that is not there.
+        if popups[itemID]?.isVisible != true { hoverPopup.closed(itemID) }
+    }
+
+    /// The pointer left an item. Closes its hover popup after a grace period
+    /// unless the pointer is back on the item or inside the popup by then.
+    public func hoverExited(_ itemID: String) {
+        guard let token = hoverPopup.exit(itemID) else { return }
+        scheduleHoverClose(itemID, token: token)
+    }
+
+    private func scheduleHoverClose(_ itemID: String, token: Int) {
+        hoverCloseWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let pointer = NSEvent.mouseLocation
+                let onItem = self.hovered == itemID
+                let inPopup = self.popups[itemID]?.contains(screenPoint: pointer) == true
+                if self.hoverPopup.graceEnded(token, pointerOnItem: onItem, pointerInPopup: inPopup) {
+                    self.closePopup(itemID)
+                }
+            }
+        }
+        hoverCloseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + hoverCloseGrace, execute: work)
+    }
+
+    private func cancelHoverClose() {
+        hoverCloseWork?.cancel()
+        hoverCloseWork = nil
+        hoverPopup.cancelPendingClose()
     }
 
     /// Opens a popup and renders it, for diagnostics.
@@ -309,10 +365,18 @@ public final class BarController {
                 self?.onPopupAction?(item, action)
             }
             created.onMouseExit = { [weak self] in
-                guard let self, let config = self.popupConfig,
+                guard let self else { return }
+                // Leaving a hover popup starts the same grace period as
+                // leaving its item.
+                self.hoverExited(itemID)
+                guard let config = self.popupConfig,
                       let spec = self.popupSpec(for: itemID, in: config) else { return }
                 guard spec.dismiss.contains(.mouseExit) else { return }
                 self.closePopup(itemID)
+            }
+            created.onMouseInside = { [weak self] in
+                guard let self, self.hoverPopup.item == itemID, self.hoverPopup.pendingClose != nil else { return }
+                self.cancelHoverClose()
             }
             popups[itemID] = created
             return created
@@ -359,6 +423,9 @@ public final class BarController {
     }
 
     private func closePopup(_ itemID: String) {
+        hoverPopup.closed(itemID)
+        if hoverPopup.item == nil { hoverCloseWork?.cancel(); hoverCloseWork = nil }
+        guard popups[itemID]?.isVisible == true else { return }
         popups[itemID]?.hide()
         removeDismissal()
     }
@@ -422,6 +489,8 @@ public final class BarController {
         hoverWork = nil
         hovered = nil
         hoveredDisplay = nil
+        cancelHoverClose()
+        hoverPopup = HoverPopupState()
         if let pointerMonitor { NSEvent.removeMonitor(pointerMonitor) }
         pointerMonitor = nil
         removeDismissal()
@@ -518,6 +587,7 @@ public final class BarController {
     public func suspend() {
         isSuspended = true
         closeAllPopups()
+        cancelHoverClose()
     }
 
     /// Rebuilds everything from scratch.
@@ -595,6 +665,19 @@ public final class BarController {
             return display.lastLayout
         }
         return displays.values.first?.lastLayout
+    }
+}
+
+extension CGRect {
+    /// Whether a pointer location from `NSEvent.mouseLocation` is inside.
+    ///
+    /// Cocoa flips the window server's y, so the pointer on the topmost pixel
+    /// row of a screen reports `y == maxY`. `contains` is half-open and
+    /// misses that row, which for a bar flush with the top edge is the row the
+    /// pointer rests on when thrown against the edge. x is not flipped and
+    /// stays half-open, so side-by-side displays do not both claim the seam.
+    @_spi(Testing) public func containsPointer(_ point: CGPoint) -> Bool {
+        point.x >= minX && point.x < maxX && point.y >= minY && point.y <= maxY
     }
 }
 
