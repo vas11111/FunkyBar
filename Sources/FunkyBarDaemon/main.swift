@@ -209,4 +209,27 @@ let delegate = AppDelegate(
     popupItem: value(after: "--capture-popup")
 )
 app.delegate = delegate
+
+// launchd stops a job with SIGTERM, a terminal sends SIGINT or SIGHUP. Left at
+// their default action each one kills the daemon outright: runtime.stop() never
+// runs, and stream children, each the leader of its own session, are orphaned
+// to launchd and keep running. A dispatch source only sees a signal whose
+// default action is disabled, hence SIG_IGN first. Children do not inherit the
+// ignore: every spawn resets all signals to their defaults.
+let terminationSignals: [DispatchSourceSignal] = [SIGTERM, SIGINT, SIGHUP].map { number in
+    signal(number, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+    source.setEventHandler {
+        MainActor.assumeIsolated { runtime.stop() }
+        // stop() sends SIGTERM now and SIGKILL 0.25s later to anything that
+        // ignores it. Exiting first would cancel the second half.
+        usleep(300_000)
+        // Die by the same signal, so launchd and the shell see why.
+        signal(number, SIG_DFL)
+        raise(number)
+    }
+    source.resume()
+    return source
+}
+
 app.run()
