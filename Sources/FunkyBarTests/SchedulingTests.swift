@@ -210,6 +210,93 @@ let schedulingSuites: [Suite] = [
         }
     },
 
+    Suite("AeroSpace event-driven queries") { s in
+        s.test("JSON listing parses names verbatim and finds focus") { t in
+            let text = #"[{"workspace":"dev ops","workspace-is-focused":false},{"workspace":"3","workspace-is-focused":true}]"#
+            let parsed = AeroSpaceProvider.parseJSON(text)
+            t.expectEqual(parsed?.workspaces, ["dev ops", "3"])
+            t.expectEqual(parsed?.focused, "3")
+            t.expectNil(AeroSpaceProvider.parseJSON("1\n2\n"))
+            t.expectNil(AeroSpaceProvider.parseJSON(#"[{"name":"1"}]"#))
+        }
+
+        s.test("subscribes to named events and re-queries once per burst in one spawn") { t in
+            try withDirectory { directory in
+                let executable = directory.appendingPathComponent("aerospace")
+                let events = directory.appendingPathComponent("events")
+                let listing = directory.appendingPathComponent("listing.json")
+                let calls = directory.appendingPathComponent("calls")
+                let subscribeArgs = directory.appendingPathComponent("subscribe-args")
+                let script = """
+                #!/bin/sh
+                if [ "$1" = subscribe ]; then
+                  echo "$@" > \(subscribeArgs.path.shellQuoted)
+                  exec /usr/bin/tail -n +1 -f \(events.path.shellQuoted)
+                fi
+                echo "$@" >> \(calls.path.shellQuoted)
+                case "$*" in *--json*) exec /bin/cat \(listing.path.shellQuoted) ;; esac
+                exit 1
+                """
+                try script.write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+                try "".write(to: events, atomically: true, encoding: .utf8)
+                try "".write(to: calls, atomically: true, encoding: .utf8)
+                try #"[{"workspace":"1","workspace-is-focused":true}]"#
+                    .write(to: listing, atomically: true, encoding: .utf8)
+                let options = try TOMLParser.parse("binary = '\(executable.path)'\nempty = 'no'")
+
+                func callCount() -> Int {
+                    ((try? String(contentsOf: calls, encoding: .utf8)) ?? "").split(separator: "\n").count
+                }
+                func append(_ lines: [String]) throws {
+                    let handle = try FileHandle(forWritingTo: events)
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: Data((lines.joined(separator: "\n") + "\n").utf8))
+                    try handle.close()
+                }
+
+                let result = try MainActor.assumeIsolated {
+                    let recorder = Recorder()
+                    let provider = AeroSpaceProvider(.init(itemID: "spaces", options: options, interval: nil))
+                    provider.start { recorder.updates.append($0) }
+                    defer { provider.stop() }
+                    _ = provider.refresh()
+                    let first = spin(until: { recorder.updates.last?.expansion == ["1"] })
+                    let afterPoll = callCount()
+
+                    // A window lands on workspace 2, which was empty.
+                    try #"[{"workspace":"1","workspace-is-focused":true},{"workspace":"2","workspace-is-focused":false}]"#
+                        .write(to: listing, atomically: true, encoding: .utf8)
+                    try append([#"{"_event":"window-detected","windowId":1,"workspace":"2"}"#])
+                    let appeared = spin(until: { recorder.updates.last?.expansion == ["1", "2"] })
+                    spin(for: AeroSpaceProvider.requeryDelay + 0.2)
+                    let afterDetect = callCount()
+
+                    // The last window on 2 closes: focus bounces inside 1.
+                    try #"[{"workspace":"1","workspace-is-focused":true}]"#
+                        .write(to: listing, atomically: true, encoding: .utf8)
+                    try append((0 ..< 5).map { #"{"_event":"focus-changed","windowId":\#($0),"workspace":"1"}"# })
+                    let emptied = spin(until: { recorder.updates.last?.expansion == ["1"] })
+                    spin(for: AeroSpaceProvider.requeryDelay + 0.2)
+                    let afterBurst = callCount()
+
+                    // Binding and mode events are not subscribed and do nothing.
+                    try append([#"{"_event":"binding-triggered","binding":"alt-1","mode":"main"}"#])
+                    spin(for: AeroSpaceProvider.requeryDelay + 0.2)
+                    return (first && appeared && emptied, [afterPoll, afterDetect, afterBurst, callCount()])
+                }
+                let subscribed = try String(contentsOf: subscribeArgs, encoding: .utf8)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                t.expectEqual(subscribed, (["subscribe"] + AeroSpaceProvider.subscribedEvents).joined(separator: " "))
+                t.expect(result.0, "workspace list did not follow window and focus events")
+                // One spawn per query: no separate --focused call.
+                t.expectEqual(result.1, [1, 2, 3, 3])
+                let listed = try String(contentsOf: calls, encoding: .utf8)
+                t.expect(!listed.contains("--focused"), "focus came from a second spawn")
+            }
+        }
+    },
+
     Suite("Ports provider off the main thread") { s in
         s.test("a running provider scans in the background and delivers through emit") { t in
             listen { port in
