@@ -16,6 +16,7 @@ public final class ClockProvider: Provider {
 
     private let timeFormatter = DateFormatter()
     private let dateFormatter = DateFormatter()
+    private var observers: [NSObjectProtocol] = []
 
     public init(_ context: ProviderContext) {
         itemID = context.itemID
@@ -27,9 +28,30 @@ public final class ClockProvider: Provider {
         dateFormatter.dateFormat = context.string("date") ?? "EEE dd"
         timeFormatter.locale = .autoupdatingCurrent
         dateFormatter.locale = .autoupdatingCurrent
+        // A formatter otherwise keeps the zone it was created in, so a laptop
+        // that changes time zone shows the old zone's time until restart.
+        timeFormatter.timeZone = .autoupdatingCurrent
+        dateFormatter.timeZone = .autoupdatingCurrent
     }
 
-    public func start(emit: @escaping @MainActor (ProviderUpdate) -> Void) {}
+    public func start(emit: @escaping @MainActor (ProviderUpdate) -> Void) {
+        // Show a zone change or a clock set at once, not at the next minute.
+        for name in [Notification.Name.NSSystemTimeZoneDidChange, .NSSystemClockDidChange] {
+            observers.append(NotificationCenter.default.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let update = self.refresh() else { return }
+                    emit(update)
+                }
+            })
+        }
+    }
+
+    public func stop() {
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
+    }
 
     public func refresh() -> ProviderUpdate? {
         let now = Date()
@@ -103,7 +125,16 @@ public final class BatteryProvider: Provider {
     private let ramp: [String]
     private let chargingIcon: String?
     private var runLoopSource: CFRunLoopSource?
+    /// What the C callback's context points at. Retained for as long as the
+    /// source exists and holds the provider weakly, so a notification that
+    /// races `stop()` or deallocation finds `nil` rather than freed memory.
+    private var callbackBox: Unmanaged<CallbackBox>?
     private var emit: (@MainActor (ProviderUpdate) -> Void)?
+
+    private final class CallbackBox {
+        weak var provider: BatteryProvider?
+        init(_ provider: BatteryProvider) { self.provider = provider }
+    }
 
     public init(_ context: ProviderContext) {
         itemID = context.itemID
@@ -114,19 +145,26 @@ public final class BatteryProvider: Provider {
 
     public func start(emit: @escaping @MainActor (ProviderUpdate) -> Void) {
         self.emit = emit
+        guard runLoopSource == nil else { return }
 
-        let context = Unmanaged.passUnretained(self).toOpaque()
+        let box = Unmanaged.passRetained(CallbackBox(self))
         guard let source = IOPSNotificationCreateRunLoopSource({ raw in
             guard let raw else { return }
-            let provider = Unmanaged<BatteryProvider>.fromOpaque(raw).takeUnretainedValue()
+            let box = Unmanaged<CallbackBox>.fromOpaque(raw).takeUnretainedValue()
             MainActor.assumeIsolated {
-                guard let update = provider.refresh() else { return }
+                guard let provider = box.provider, let update = provider.refresh() else { return }
                 provider.emit?(update)
             }
-        }, context)?.takeRetainedValue() else { return }
+        }, box.toOpaque())?.takeRetainedValue() else {
+            box.release()
+            return
+        }
 
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+        // Common modes, so a power change during menu or popup tracking is
+        // not held back until tracking ends.
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         runLoopSource = source
+        callbackBox = box
     }
 
     public func refresh() -> ProviderUpdate? {
@@ -134,10 +172,25 @@ public final class BatteryProvider: Provider {
               let sources = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef]
         else { return nil }
 
-        for source in sources {
-            guard let description = IOPSGetPowerSourceDescription(blob, source)?
-                .takeUnretainedValue() as? [String: Any] else { continue }
+        let descriptions = sources.compactMap {
+            IOPSGetPowerSourceDescription(blob, $0)?.takeUnretainedValue() as? [String: Any]
+        }
+        guard let description = Self.primarySource(descriptions) else { return nil }
+        return update(from: description)
+    }
 
+    /// The source the battery item describes: the internal battery when there
+    /// is one, otherwise the first present source (a UPS on a desktop).
+    ///
+    /// The list order is not documented, so taking the first entry let a UPS
+    /// attached to a laptop stand in for the laptop's own battery.
+    public nonisolated static func primarySource(_ descriptions: [[String: Any]]) -> [String: Any]? {
+        let present = descriptions.filter { $0[kIOPSIsPresentKey] as? Bool ?? true }
+        return present.first { ($0[kIOPSTypeKey] as? String) == kIOPSInternalBatteryType } ?? present.first
+    }
+
+    func update(from description: [String: Any]) -> ProviderUpdate {
+        do {
             let current = description[kIOPSCurrentCapacityKey] as? Int ?? 0
             let max = description[kIOPSMaxCapacityKey] as? Int ?? 100
             let percent = max > 0 ? Int((Double(current) / Double(max) * 100).rounded()) : 0
@@ -166,7 +219,6 @@ public final class BatteryProvider: Provider {
 
             return ProviderUpdate(itemID: itemID, values: values)
         }
-        return nil
     }
 
     /// Picks a glyph from the configured ramp, lowest charge first.
@@ -179,9 +231,14 @@ public final class BatteryProvider: Provider {
 
     public func stop() {
         if let runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .defaultMode)
+            // Invalidate, not only remove: removal from one mode leaves the
+            // source live anywhere else it was added.
+            CFRunLoopSourceInvalidate(runLoopSource)
         }
         runLoopSource = nil
+        // The source is gone, so nothing can deliver the context any more.
+        callbackBox?.release()
+        callbackBox = nil
         emit = nil
     }
 }

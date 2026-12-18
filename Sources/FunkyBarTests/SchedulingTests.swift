@@ -478,4 +478,53 @@ let schedulingSuites: [Suite] = [
                   + " fresh: \(String(format: "%.2f", fresh / Double(iterations) * 1000))ms")
         }
     },
+
+    Suite("Clock and battery") { s in
+        // Following a system time zone change is not tested: autoupdating
+        // zones track the system setting, which a test cannot change without
+        // root, and NSTimeZone.default does not move them.
+
+        s.test("time zone and clock notifications repaint at once, and stop silences them") { t in
+            let counts = MainActor.assumeIsolated {
+                let recorder = Recorder()
+                let provider = ClockProvider(.init(itemID: "clock", options: TOMLTable(), interval: nil))
+                provider.start { recorder.updates.append($0) }
+                NotificationCenter.default.post(name: .NSSystemTimeZoneDidChange, object: nil)
+                NotificationCenter.default.post(name: .NSSystemClockDidChange, object: nil)
+                let live = recorder.updates.count
+                provider.stop()
+                NotificationCenter.default.post(name: .NSSystemTimeZoneDidChange, object: nil)
+                return [live, recorder.updates.count]
+            }
+            t.expectEqual(counts, [2, 2])
+        }
+
+        s.test("the internal battery wins over a UPS, and absent sources are skipped") { t in
+            let ups: [String: Any] = [kIOPSTypeKey: kIOPSUPSType, kIOPSIsPresentKey: true, kIOPSNameKey: "UPS"]
+            let battery: [String: Any] = [kIOPSTypeKey: kIOPSInternalBatteryType, kIOPSIsPresentKey: true,
+                                          kIOPSNameKey: "Internal"]
+            let absent: [String: Any] = [kIOPSTypeKey: kIOPSInternalBatteryType, kIOPSIsPresentKey: false,
+                                         kIOPSNameKey: "Absent"]
+            func name(_ list: [[String: Any]]) -> String? {
+                BatteryProvider.primarySource(list)?[kIOPSNameKey] as? String
+            }
+            t.expectEqual(name([ups, battery]), "Internal")
+            t.expectEqual(name([absent, ups]), "UPS")
+            t.expectEqual(name([ups]), "UPS")
+            t.expectNil(name([absent]))
+        }
+
+        s.test("battery start and stop can repeat without leaking a live source") { t in
+            MainActor.assumeIsolated {
+                for _ in 0 ..< 3 {
+                    let provider = BatteryProvider(.init(itemID: "battery", options: TOMLTable(), interval: nil))
+                    provider.start { _ in }
+                    provider.start { _ in }
+                    provider.stop()
+                    provider.stop()
+                }
+            }
+            t.expect(true)
+        }
+    },
 ]
