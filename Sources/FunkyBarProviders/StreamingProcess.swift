@@ -12,26 +12,62 @@ import Foundation
 /// window manager does not permanently deafen the bar.
 public final class StreamingProcess: @unchecked Sendable {
 
+    /// How a dead stream is restarted.
+    ///
+    /// Backoff resets only after a child has stayed up for `healthyUptime`.
+    /// Resetting on output instead let a source that prints one line and
+    /// exits restart every half second forever, which is about 170,000 spawns
+    /// a day: the exact cost this rewrite exists to remove.
+    public struct RestartPolicy: Sendable {
+        public var initialDelay: Double
+        public var maximumDelay: Double
+        public var healthyUptime: Double
+
+        public init(initialDelay: Double = 0.5, maximumDelay: Double = 300, healthyUptime: Double = 10) {
+            // A zero delay doubles to zero: a tight respawn loop.
+            self.initialDelay = max(0.01, initialDelay)
+            self.maximumDelay = max(self.initialDelay, maximumDelay)
+            self.healthyUptime = max(0, healthyUptime)
+        }
+    }
+
     private let executable: String
     private let arguments: [String]
+    private let policy: RestartPolicy
     private let onLine: @MainActor (String) -> Void
     private let queue = DispatchQueue(label: "funkybar.stream", qos: .utility)
 
     private let lock = NSLock()
+    /// The current generation's child, for `isRunning`.
     private var pid: pid_t = 0
+    /// Every child spawned and not yet reaped, from any generation. Only these
+    /// are ever signalled, always under `lock`, and a reader removes its child
+    /// under `lock` before `waitpid` frees the pid. So no signal, however
+    /// delayed, can reach a pid the kernel has handed to someone else.
+    private var unreaped = Set<pid_t>()
     private var stopped = true
-    private var restartDelay: Double = 0.5
+    /// Bumped by `start()` and `stop()`. A reader or a pending restart from an
+    /// earlier generation must not spawn into, or deliver lines to, the
+    /// current one.
+    private var generation: UInt64 = 0
+    private var restartDelay: Double
     private let pendingLines = DispatchSemaphore(value: 128)
 
-    public init(command: String, onLine: @escaping @MainActor (String) -> Void) {
+    public init(command: String, restart: RestartPolicy = RestartPolicy(),
+                onLine: @escaping @MainActor (String) -> Void) {
         self.executable = "/bin/sh"
         self.arguments = ["-c", "exec \(command)"]
+        self.policy = restart
+        self.restartDelay = restart.initialDelay
         self.onLine = onLine
     }
 
-    public init(executable: String, arguments: [String], onLine: @escaping @MainActor (String) -> Void) {
+    public init(executable: String, arguments: [String], restart: RestartPolicy = RestartPolicy(),
+                onLine: @escaping @MainActor (String) -> Void) {
         self.executable = executable
         self.arguments = arguments
+        self.policy = restart
+        self.restartDelay = restart.initialDelay
         self.onLine = onLine
     }
 
@@ -46,31 +82,37 @@ public final class StreamingProcess: @unchecked Sendable {
         lock.lock()
         guard stopped else { lock.unlock(); return }
         stopped = false
+        generation &+= 1
+        let current = generation
+        restartDelay = policy.initialDelay
         lock.unlock()
-        spawn()
+        spawn(current)
     }
 
     public func stop() {
         lock.lock()
         stopped = true
-        let child = pid
+        generation &+= 1
+        let children = Array(unreaped)
+        // Signal only, and under the lock (see `unreaped`). The read loop owns
+        // the descriptor and closes it once the kill drops the write end and
+        // `read` returns EOF. Closing it here as well would be a double close,
+        // and fd numbers get reused, so the second close can land on an
+        // unrelated live descriptor.
+        for child in children { terminate(child) }
         lock.unlock()
 
-        // Signal only. The read loop owns the descriptor and closes it once
-        // the kill drops the write end and `read` returns EOF. Closing it here
-        // as well would be a double close, and fd numbers get reused, so the
-        // second close can land on an unrelated live descriptor.
-        terminate(child)
         // An uncooperative source must not retain a read thread or survive a
-        // reload. The read loop clears pid after reaping, preventing a delayed
-        // signal from hitting a reused pid.
+        // reload. Keyed on `unreaped`, not on `stopped`, so a `start()` that
+        // follows at once cannot spare the old child.
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) { [weak self] in
             guard let self else { return }
             self.lock.lock()
             defer { self.lock.unlock() }
-            guard self.stopped, self.pid == child, child > 0 else { return }
-            kill(-child, SIGKILL)
-            kill(child, SIGKILL)
+            for child in children where self.unreaped.contains(child) {
+                kill(-child, SIGKILL)
+                kill(child, SIGKILL)
+            }
         }
     }
 
@@ -90,18 +132,23 @@ public final class StreamingProcess: @unchecked Sendable {
         return pid > 0 && !stopped
     }
 
-    private func spawn() {
+    /// True while `generation` is the live one. Call with `lock` held.
+    private func isCurrent(_ generation: UInt64) -> Bool {
+        !stopped && self.generation == generation
+    }
+
+    private func spawn(_ generation: UInt64) {
         guard !executable.isEmpty,
               ([executable] + arguments).allSatisfy({ !$0.utf8.contains(0) }) else { return }
         var fds: [Int32] = [0, 0]
-        guard pipe(&fds) == 0 else { return scheduleRestart() }
+        guard pipe(&fds) == 0 else { return scheduleRestart(generation, ranFor: 0) }
 
         var attributes: posix_spawnattr_t?
         posix_spawnattr_init(&attributes)
         defer { posix_spawnattr_destroy(&attributes) }
-        // Same session rule as ProcessRunner: a child in session 0 breaks
-        // waitpid for anything it spawns (#807).
-        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
+        // Same session and signal rules as ProcessRunner: a child in session
+        // 0 breaks waitpid for anything it spawns (#807).
+        configureChildAttributes(&attributes)
 
         var actions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&actions)
@@ -123,43 +170,56 @@ public final class StreamingProcess: @unchecked Sendable {
 
         guard status == 0 else {
             close(fds[0])
-            return scheduleRestart()
+            return scheduleRestart(generation, ranFor: 0)
         }
+        let started = ProcessInfo.processInfo.systemUptime
 
         lock.lock()
-        let shouldStop = stopped
-        if !shouldStop { pid = child }
+        let current = isCurrent(generation)
+        if current {
+            pid = child
+            unreaped.insert(child)
+        }
         lock.unlock()
 
-        if shouldStop {
-            // Told to stop mid-spawn. Reap here, or it becomes a zombie that
-            // is never waited on and the pid is held for the process lifetime.
-            terminate(child)
+        if !current {
+            // Told to stop mid-spawn. Nobody else knows this pid, so it is safe
+            // to signal outside the lock. Reap here, or it becomes a zombie
+            // that is never waited on and the pid is held for the process
+            // lifetime.
             kill(-child, SIGKILL)
             kill(child, SIGKILL)
             close(fds[0])
             var ignored: Int32 = 0
-            waitpid(child, &ignored, 0)
+            while waitpid(child, &ignored, 0) < 0, errno == EINTR {}
             return
         }
 
         let readFD = fds[0]
         let childPID = child
         queue.async { [self] in
-            self.readLines(from: readFD)
+            self.readLines(from: readFD, generation: generation)
+
+            // Wait without reaping, forget the pid, then reap. Reaping first
+            // left a window where stop()'s delayed SIGKILL still saw the pid
+            // as ours after the kernel was free to reuse it.
+            var info = siginfo_t()
+            while waitid(P_PID, id_t(childPID), &info, WEXITED | WNOWAIT) < 0, errno == EINTR {}
+            let ranFor = ProcessInfo.processInfo.systemUptime - started
+
+            self.lock.lock()
+            self.unreaped.remove(childPID)
+            if self.pid == childPID { self.pid = 0 }
+            self.lock.unlock()
 
             var exitStatus: Int32 = 0
             while waitpid(childPID, &exitStatus, 0) < 0, errno == EINTR {}
 
-            self.lock.lock()
-            if self.pid == childPID { self.pid = 0 }
-            self.lock.unlock()
-
-            self.scheduleRestart()
+            self.scheduleRestart(generation, ranFor: ranFor)
         }
     }
 
-    private func readLines(from fd: Int32) {
+    private func readLines(from fd: Int32, generation: UInt64) {
         defer { close(fd) }
         var pending = Data()
         var discardingLongLine = false
@@ -184,28 +244,23 @@ public final class StreamingProcess: @unchecked Sendable {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !line.isEmpty else { continue }
 
-                // A live stream means the source is healthy; reset backoff.
-                lock.lock()
-                restartDelay = 0.5
-                lock.unlock()
-
                 // Apply backpressure if the main thread cannot consume a
                 // noisy source. Queueing unlimited callbacks defeats the line
                 // size cap just as effectively as one unlimited line.
                 while pendingLines.wait(timeout: .now() + 0.1) != .success {
                     lock.lock()
-                    let halted = stopped
+                    let live = isCurrent(generation)
                     lock.unlock()
-                    if halted { return }
+                    if !live { return }
                 }
                 let gate = pendingLines
                 DispatchQueue.main.async { [weak self] in
                     defer { gate.signal() }
                     guard let self else { return }
                     self.lock.lock()
-                    let active = !self.stopped
+                    let live = self.isCurrent(generation)
                     self.lock.unlock()
-                    guard active else { return }
+                    guard live else { return }
                     MainActor.assumeIsolated { self.onLine(line) }
                 }
             }
@@ -216,21 +271,21 @@ public final class StreamingProcess: @unchecked Sendable {
         }
     }
 
-    private func scheduleRestart() {
+    private func scheduleRestart(_ generation: UInt64, ranFor uptime: Double) {
         lock.lock()
-        let shouldStop = stopped
+        guard isCurrent(generation) else { lock.unlock(); return }
+        if uptime >= policy.healthyUptime { restartDelay = policy.initialDelay }
         let delay = restartDelay
-        restartDelay = min(restartDelay * 2, 30)
+        restartDelay = min(restartDelay * 2, policy.maximumDelay)
         lock.unlock()
 
-        guard !shouldStop else { return }
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let halted = self.stopped
+            let live = self.isCurrent(generation)
             self.lock.unlock()
-            guard !halted else { return }
-            self.spawn()
+            guard live else { return }
+            self.spawn(generation)
         }
     }
 }

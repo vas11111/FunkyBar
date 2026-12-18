@@ -380,7 +380,8 @@ let stabilitySuites: [Suite] = [
             let started = Date()
             let result = ProcessRunner(timeout: 0.1).runSynchronously("sleep 2 & exit 0")
             guard case .success(let output) = result else { return t.fail("spawn failed") }
-            t.expect(output.timedOut)
+            // The direct child exited in time, so its status is the answer.
+            t.expectEqual(output.status, 0)
             t.expect(Date().timeIntervalSince(started) < 1)
         }
     },
