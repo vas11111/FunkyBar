@@ -126,6 +126,13 @@ public struct ConfigReader {
         }
     }
 
+    /// Largest magnitude accepted for any length, inset or offset, in points.
+    ///
+    /// Finiteness alone is not enough: `padding = { left = 1e308, right =
+    /// 1e308 }` is finite per side, sums to infinity in layout, and the NaN
+    /// frames that follow make CALayer throw. No screen is near this wide.
+    public static let maxLength: Double = 10_000
+
     /// A non-negative number, rejecting negatives with a specific message.
     public func length(_ key: String) -> Double? {
         guard let value = double(key) else { return nil }
@@ -133,6 +140,32 @@ public struct ConfigReader {
             sink.error(
                 "'\(label(key))' must not be negative, got \(value)",
                 at: table[key]?.location ?? location
+            )
+            return nil
+        }
+        guard value <= Self.maxLength else {
+            sink.error(
+                "'\(label(key))' is too large, got \(value)",
+                at: table[key]?.location ?? location,
+                hint: "lengths are in points and may be at most \(Int(Self.maxLength))"
+            )
+            return nil
+        }
+        return value
+    }
+
+    /// A signed geometry value (inset side, offset), bounded in magnitude.
+    ///
+    /// Negative insets stay legal: sketchybar configs use a negative padding
+    /// to pull neighbours together, and the layout clamps the resulting box
+    /// at zero width rather than drawing it inside out.
+    public func signedLength(_ key: String) -> Double? {
+        guard let value = double(key) else { return nil }
+        guard abs(value) <= Self.maxLength else {
+            sink.error(
+                "'\(label(key))' is too large, got \(value)",
+                at: table[key]?.location ?? location,
+                hint: "lengths are in points and may be at most \(Int(Self.maxLength)) either way"
             )
             return nil
         }
@@ -248,7 +281,7 @@ public struct ConfigReader {
 
         switch node.value {
         case .integer, .double:
-            guard let value = double(key) else { return nil }
+            guard let value = signedLength(key) else { return nil }
             return Insets(all: value)
 
         case .table(let child):
@@ -256,13 +289,13 @@ public struct ConfigReader {
             reader.warnUnknownKeys(["top", "bottom", "left", "right", "leading", "trailing",
                                     "horizontal", "vertical", "all"])
             var insets = Insets()
-            if let all = reader.double("all") { insets = Insets(all: all) }
-            if let h = reader.double("horizontal") { insets.leading = h; insets.trailing = h }
-            if let v = reader.double("vertical") { insets.top = v; insets.bottom = v }
-            if let value = reader.double("top") { insets.top = value }
-            if let value = reader.double("bottom") { insets.bottom = value }
-            if let value = reader.double("left") ?? reader.double("leading") { insets.leading = value }
-            if let value = reader.double("right") ?? reader.double("trailing") { insets.trailing = value }
+            if let all = reader.signedLength("all") { insets = Insets(all: all) }
+            if let h = reader.signedLength("horizontal") { insets.leading = h; insets.trailing = h }
+            if let v = reader.signedLength("vertical") { insets.top = v; insets.bottom = v }
+            if let value = reader.signedLength("top") { insets.top = value }
+            if let value = reader.signedLength("bottom") { insets.bottom = value }
+            if let value = reader.signedLength("left") ?? reader.signedLength("leading") { insets.leading = value }
+            if let value = reader.signedLength("right") ?? reader.signedLength("trailing") { insets.trailing = value }
             return insets
 
         default:
@@ -279,7 +312,7 @@ public struct ConfigReader {
         }
         let reader = ConfigReader(table: child, path: label(key), sink: sink)
         reader.warnUnknownKeys(["x", "y"])
-        return Offset(x: reader.double("x") ?? 0, y: reader.double("y") ?? 0)
+        return Offset(x: reader.signedLength("x") ?? 0, y: reader.signedLength("y") ?? 0)
     }
 
     // MARK: - Enums

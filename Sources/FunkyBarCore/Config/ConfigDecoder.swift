@@ -239,11 +239,27 @@ public enum ConfigDecoder {
 
     /// Returns one item, or several when `repeat` holds fixed values.
     private static func decodeItems(_ reader: ConfigReader, defaults: DefaultsConfig) -> [ItemConfig] {
-        reader.warnUnknownKeys(itemKeys)
-
         let providerKind = reader.isTable("provider")
             ? reader.child("provider")?.string("kind")
             : reader.string("provider")
+
+        if reader.isString("provider") {
+            // `provider = "x"` carries its options inline on the item, and
+            // decodeProvider hands every key the item schema does not claim
+            // to the provider. Warning on those was a false "unknown key" for
+            // every option (`format`, `channel`, ...). Only a key that looks
+            // like a misspelt item key is still worth a warning.
+            for (key, node) in reader.table.entries where !itemKeys.contains(key) {
+                guard let match = ConfigReader.closestMatch(to: key, in: itemKeys) else { continue }
+                reader.sink.warn(
+                    "unknown key '\(reader.path).\(key)', passed to provider '\(providerKind ?? "")' as an option",
+                    at: node.location,
+                    hint: "did you mean '\(match)'?"
+                )
+            }
+        } else {
+            reader.warnUnknownKeys(itemKeys)
+        }
         let explicitID = reader.string("id")
 
         guard let baseID = explicitID ?? providerKind else {
@@ -287,9 +303,10 @@ public enum ConfigDecoder {
         if let actions = reader.child("on_click") { item.actions = decodeActions(actions) }
         if let states = reader.child("states") { item.states = decodeStates(states) }
         if reader.isTable("popup"), let popup = reader.child("popup") { item.popup = decodePopup(popup) }
-        else if let trigger = reader.string("popup") {
+        // `popup = "hovr"` used to fall back to .click silently.
+        else if let trigger = reader.enumeration("popup", as: PopupSpec.Trigger.self) {
             var spec = PopupSpec()
-            spec.trigger = PopupSpec.Trigger(rawValue: trigger) ?? .click
+            spec.trigger = trigger
             item.popup = spec
         }
 

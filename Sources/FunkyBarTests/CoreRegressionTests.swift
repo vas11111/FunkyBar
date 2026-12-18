@@ -155,6 +155,149 @@ let coreTOMLRegressionTests = Suite("Core regressions: TOML grammar") { s in
     }
 }
 
+private func decode(_ source: String) throws -> ConfigDecoder.Outcome {
+    ConfigDecoder.decode(try TOMLParser.parse(source))
+}
+
+private func messages(_ items: [ConfigDiagnostic]) -> [String] { items.map(\.message) }
+
+let coreDiagnosticsRegressionTests = Suite("Core regressions: tokens and diagnostics") { s in
+
+    s.test("a theme token may contain '-'") { t in
+        // The token body allowed only alphanumerics, '.', '_', so this
+        // rendered literally with no diagnostic.
+        let outcome = try decode("""
+        [theme]
+        accent-dark = "#112233"
+        [[item]]
+        id = "x"
+        label = { text = "hi", color = "$accent-dark" }
+        """)
+        t.expectEqual(messages(outcome.diagnostics.items), [])
+        let item = try t.require(outcome.config.item(withID: "x"))
+        t.expectEqual(item.label.color, try Color.parse("#112233").get())
+    }
+
+    s.test("literal and template strings that start with '$' are not tokens") { t in
+        let outcome = try decode("""
+        [theme]
+        a = "#000000"
+        [[item]]
+        id = "x"
+        label = "$5"
+        icon = "${price}"
+        [[item]]
+        id = "y"
+        label = "$-5"
+        """)
+        t.expectEqual(messages(outcome.diagnostics.items), [])
+        t.expectEqual(outcome.config.item(withID: "x")?.label.template.source, "$5")
+        t.expectEqual(outcome.config.item(withID: "y")?.label.template.source, "$-5")
+    }
+
+    s.test("a theme error does not hide token errors elsewhere") { t in
+        // A settle-pass error used to return the raw root, dropping every
+        // diagnostic outside the theme.
+        let outcome = try decode("""
+        [theme]
+        a = "$nope"
+        [[item]]
+        id = "x"
+        label = { text = "hi", color = "$missing" }
+        """)
+        let errors = messages(outcome.diagnostics.errors)
+        t.expectEqual(errors.filter { $0.contains("'$nope'") }.count, 1, "\(errors)")
+        t.expectEqual(errors.filter { $0.contains("'$missing'") }.count, 1, "\(errors)")
+    }
+
+    s.test("inline provider options are not unknown keys") { t in
+        let outcome = try decode("""
+        [[item]]
+        id = "x"
+        provider = "clock"
+        time = "HH:mm"
+        format = "{time}"
+        """)
+        t.expectEqual(messages(outcome.diagnostics.items), [])
+        let options = try t.require(outcome.config.item(withID: "x")?.provider?.options)
+        t.expectEqual(options.keys.sorted(), ["format", "time"])
+    }
+
+    s.test("a misspelt item key next to an inline provider still warns") { t in
+        let outcome = try decode("""
+        [[item]]
+        id = "x"
+        provider = "clock"
+        lable = "hi"
+        """)
+        let warning = try t.require(outcome.diagnostics.warnings.first)
+        t.expectContains(warning.message, "item[0].lable")
+        t.expectEqual(warning.hint, "did you mean 'label'?")
+    }
+
+    s.test("a table-form provider leaves unknown item keys reported") { t in
+        let outcome = try decode("""
+        [[item]]
+        id = "x"
+        format = "{time}"
+        [item.provider]
+        kind = "clock"
+        """)
+        t.expectEqual(messages(outcome.diagnostics.warnings), ["unknown key 'item[0].format'"])
+    }
+
+    s.test("a misspelt popup trigger is an error, not a click popup") { t in
+        let outcome = try decode("""
+        [[item]]
+        id = "x"
+        label = "hi"
+        popup = "hovr"
+        """)
+        t.expectContains(try t.require(outcome.diagnostics.errors.first).message, "item[0].popup")
+        t.expectNil(outcome.config.item(withID: "x")?.popup)
+        let hover = try decode("[[item]]\nid = \"x\"\npopup = \"hover\"\n")
+        t.expectEqual(hover.config.item(withID: "x")?.popup?.trigger, .hover)
+    }
+
+    s.test("a fullwidth hex digit is not a colour") { t in
+        // isHexDigit accepted it, UInt8(radix:) returned nil, nil became 0.
+        t.expectEqual(Color.parse("#\u{FF46}\u{FF46}\u{FF46}\u{FF46}\u{FF46}\u{FF46}"),
+                      .failure(.badDigits))
+        t.expectEqual(Color.parse("#\u{0661}23"), .failure(.badDigits))
+        t.expectEqual(Color.parse("#fff"), .success(.white))
+        t.expectEqual(Color.parse("0xFF000000"), .success(.black))
+        t.expectEqual(Color.parse("#80ff0000"),
+                      .success(Color(red: 1, green: 0, blue: 0, alpha: 128.0 / 255.0)))
+        t.expectEqual(Color.parse("#ff"), .failure(.badLength(2)))
+    }
+
+    s.test("lengths, insets and offsets are bounded in magnitude") { t in
+        // 1e308 per side is finite but sums to infinity, and the NaN frames
+        // that follow make CALayer throw.
+        let outcome = try decode("""
+        [bar]
+        height = 20000
+        padding = { left = 1e308, right = 1e308 }
+        offset = { x = -1e308, y = 0 }
+        """)
+        let errors = messages(outcome.diagnostics.errors)
+        t.expectEqual(errors.count, 4, "\(errors)")
+        t.expect(errors.allSatisfy { $0.contains("too large") }, "\(errors)")
+
+        // Negative insets keep working; sketchybar configs rely on them.
+        let negative = try decode("""
+        [[item]]
+        id = "x"
+        label = "hi"
+        padding = { left = -4 }
+        margin = -2
+        """)
+        t.expectEqual(messages(negative.diagnostics.items), [])
+        t.expectEqual(negative.config.item(withID: "x")?.padding.leading, -4)
+    }
+}
+
 let coreRegressionSuites: [Suite] = [
     coreTOMLRegressionTests,
+    coreDiagnosticsRegressionTests,
 ]
