@@ -210,6 +210,59 @@ let schedulingSuites: [Suite] = [
         }
     },
 
+    Suite("File watcher re-arming") { s in
+        s.test("sibling churn neither reports nor re-opens the watch") { t in
+            try withDirectory { directory in
+                let file = directory.appendingPathComponent("state")
+                try "initial".write(to: file, atomically: true, encoding: .utf8)
+                let result = try MainActor.assumeIsolated {
+                    let recorder = Recorder()
+                    let watcher = FileWatcher(path: file.path) { recorder.fires += 1 }
+                    watcher.start()
+                    defer { watcher.stop() }
+                    let armed = watcher.armCount
+                    for index in 0 ..< 5 {
+                        try "x".write(to: directory.appendingPathComponent("sibling\(index)"),
+                                      atomically: true, encoding: .utf8)
+                        spin(for: 0.08)
+                    }
+                    spin(for: 0.15)
+                    return [armed, watcher.armCount, recorder.fires]
+                }
+                t.expectEqual(result, [1, 1, 0])
+            }
+        }
+
+        s.test("in-place writes keep the watch; a replaced inode re-arms it") { t in
+            try withDirectory { directory in
+                let file = directory.appendingPathComponent("state")
+                try Data("initial".utf8).write(to: file)
+                let result = try MainActor.assumeIsolated {
+                    let recorder = Recorder()
+                    let watcher = FileWatcher(path: file.path) { recorder.fires += 1 }
+                    watcher.start()
+                    defer { watcher.stop() }
+                    let handle = try FileHandle(forWritingTo: file)
+                    try handle.truncate(atOffset: 0)
+                    try handle.write(contentsOf: Data("updated".utf8))
+                    try handle.close()
+                    _ = spin(until: { recorder.fires >= 1 })
+                    let inPlace = watcher.armCount
+                    try "replaced".write(to: file, atomically: true, encoding: .utf8)
+                    _ = spin(until: { recorder.fires >= 2 })
+                    // The new inode must be watched: write it in place.
+                    let replacedArms = watcher.armCount
+                    let again = try FileHandle(forWritingTo: file)
+                    try again.write(contentsOf: Data("more".utf8))
+                    try again.close()
+                    _ = spin(until: { recorder.fires >= 3 })
+                    return [inPlace, replacedArms, recorder.fires]
+                }
+                t.expectEqual(result, [1, 2, 3])
+            }
+        }
+    },
+
     Suite("AeroSpace event-driven queries") { s in
         s.test("JSON listing parses names verbatim and finds focus") { t in
             let text = #"[{"workspace":"dev ops","workspace-is-focused":false},{"workspace":"3","workspace-is-focused":true}]"#
