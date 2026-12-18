@@ -485,9 +485,13 @@ public final class BarController {
     }
 
     private func closePopup(_ itemID: String) {
+        // Only a popup that is actually open ends hover tracking. Opening one
+        // calls closeAllPopups(), which reaches this item's own hidden window;
+        // clearing the state there forgot the hover popup it was opening, so
+        // from the second hover on it never closed on exit.
+        guard popups[itemID]?.isVisible == true else { return }
         hoverPopup.closed(itemID)
         if hoverPopup.item == nil { hoverCloseWork?.cancel(); hoverCloseWork = nil }
-        guard popups[itemID]?.isVisible == true else { return }
         popups[itemID]?.hide()
         removeDismissal()
     }

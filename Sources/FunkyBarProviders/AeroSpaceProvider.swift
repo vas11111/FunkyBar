@@ -197,10 +197,15 @@ public final class AeroSpaceProvider: Provider {
                 return
             }
             // Older AeroSpace: one listing plus a separate focus query. Only
-            // remember that once the plain listing works, so AeroSpace merely
-            // not running does not disable the single-call path for good.
+            // remember that when the JSON call really ran and was refused and
+            // the plain listing then works. A busy runner, a timeout or a
+            // spawn failure says nothing about the flag, and AeroSpace merely
+            // not running must not disable the single-call path for good.
+            var refused = false
+            if case .success(let output) = result, !output.timedOut { refused = true }
+            let jsonRefused = refused
             Self.legacyQuery(runner: runner, binary: binary, arguments: listArguments) { all, focus in
-                if all != nil { disableJSON() }
+                if all != nil, jsonRefused { disableJSON() }
                 finish(all, focus)
             }
         }
@@ -212,6 +217,10 @@ public final class AeroSpaceProvider: Provider {
         inFlight = false
         guard emit != nil else { return }
         if let all {
+            // AeroSpace answers, so a stream waiting out a long backoff from
+            // a cold start (bar launched before AeroSpace) can come back now
+            // instead of leaving focus to the 60s poll for minutes.
+            stream?.restartIfWaiting()
             workspaces = all
             // Polling still corrects focus when no stream is present, but
             // never overwrites an event received during the query.

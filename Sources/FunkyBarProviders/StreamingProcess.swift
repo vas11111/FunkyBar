@@ -51,6 +51,10 @@ public final class StreamingProcess: @unchecked Sendable {
     /// current one.
     private var generation: UInt64 = 0
     private var restartDelay: Double
+    /// Bumped whenever a scheduled restart is armed or superseded; a delayed
+    /// restart spawns only if its ticket is still the latest.
+    private var restartTicket: UInt64 = 0
+    private var restartPending = false
     private let pendingLines = DispatchSemaphore(value: 128)
 
     public init(command: String, restart: RestartPolicy = RestartPolicy(),
@@ -85,6 +89,7 @@ public final class StreamingProcess: @unchecked Sendable {
         generation &+= 1
         let current = generation
         restartDelay = policy.initialDelay
+        restartPending = false
         lock.unlock()
         spawn(current)
     }
@@ -93,6 +98,7 @@ public final class StreamingProcess: @unchecked Sendable {
         lock.lock()
         stopped = true
         generation &+= 1
+        restartPending = false
         let children = Array(unreaped)
         // Signal only, and under the lock (see `unreaped`). The read loop owns
         // the descriptor and closes it once the kill drops the write end and
@@ -277,16 +283,44 @@ public final class StreamingProcess: @unchecked Sendable {
         if uptime >= policy.healthyUptime { restartDelay = policy.initialDelay }
         let delay = restartDelay
         restartDelay = min(restartDelay * 2, policy.maximumDelay)
+        restartTicket &+= 1
+        let ticket = restartTicket
+        restartPending = true
         lock.unlock()
 
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let live = self.isCurrent(generation)
+            let live = self.isCurrent(generation) && self.restartPending && self.restartTicket == ticket
+            if live { self.restartPending = false }
             self.lock.unlock()
             guard live else { return }
             self.spawn(generation)
         }
+    }
+
+    /// Restarts at once if the stream is down and waiting out a backoff.
+    ///
+    /// For a caller that has just seen the source answer some other way, such
+    /// as a successful poll. The backoff starts over, since the evidence is
+    /// that the source is back. Returns whether a restart happened.
+    @discardableResult
+    public func restartIfWaiting() -> Bool {
+        lock.lock()
+        guard !stopped, restartPending else { lock.unlock(); return false }
+        restartPending = false
+        restartTicket &+= 1
+        restartDelay = policy.initialDelay
+        let current = generation
+        lock.unlock()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let live = self.isCurrent(current)
+            self.lock.unlock()
+            if live { self.spawn(current) }
+        }
+        return true
     }
 }
 

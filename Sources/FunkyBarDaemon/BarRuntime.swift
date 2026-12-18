@@ -512,7 +512,7 @@ final class BarRuntime {
             case .success:
                 return
             case .failure(.busy):
-                message = "\(what) dropped: too many commands already running"
+                message = "\(what) dropped: the bar is already running too many commands"
             case .failure(.spawnFailed(let code)):
                 message = "\(what) failed to start: \(String(cString: strerror(code)))"
             }

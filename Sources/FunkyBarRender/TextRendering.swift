@@ -79,6 +79,10 @@ public enum FontResolver {
     nonisolated(unsafe) private static var _textRedrawLayers = Set<ObjectIdentifier>()
     nonisolated(unsafe) private static var _imageDecodes = 0
     nonisolated(unsafe) private static var _imageAssigns = 0
+    /// Off in the daemon: the redraw set holds one entry per layer ever
+    /// invalidated, and popup rows are recreated on every open, so counting
+    /// unconditionally grew without bound. `reset()` turns counting on.
+    nonisolated(unsafe) private static var enabled = false
 
     public static var shapes: Int { lock.withLock { _shapes } }
     /// Text layers marked for redraw. Core Animation draws each once per
@@ -91,17 +95,18 @@ public enum FontResolver {
     public static var imageAssigns: Int { lock.withLock { _imageAssigns } }
 
     public static func reset() {
-        lock.withLock { _shapes = 0; _textInvalidations = 0; _textRedrawLayers.removeAll(); _imageDecodes = 0; _imageAssigns = 0 }
+        lock.withLock { enabled = true; _shapes = 0; _textInvalidations = 0; _textRedrawLayers.removeAll(); _imageDecodes = 0; _imageAssigns = 0 }
     }
-    static func countShape() { lock.withLock { _shapes += 1 } }
+    static func countShape() { lock.withLock { if enabled { _shapes += 1 } } }
     static func countTextRedraw(_ layer: CALayer) {
         lock.withLock {
+            guard enabled else { return }
             _textInvalidations += 1
             _textRedrawLayers.insert(ObjectIdentifier(layer))
         }
     }
-    static func countImageDecode() { lock.withLock { _imageDecodes += 1 } }
-    static func countImageAssign() { lock.withLock { _imageAssigns += 1 } }
+    static func countImageDecode() { lock.withLock { if enabled { _imageDecodes += 1 } } }
+    static func countImageAssign() { lock.withLock { if enabled { _imageAssigns += 1 } } }
 }
 
 /// A shaped line plus the metrics needed to place it.

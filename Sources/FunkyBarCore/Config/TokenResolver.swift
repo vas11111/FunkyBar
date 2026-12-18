@@ -144,6 +144,18 @@ public enum TokenResolver {
         case .string(let text):
             guard let path = tokenPath(text) else { return node }
             guard let resolved = lookup(path, in: theme) else {
+                // '-' made names like "$HOME-dir" look like tokens. Before it
+                // was allowed they were plain text, so an unresolved one stays
+                // text and only warns, rather than refusing to load a config
+                // that worked.
+                if text.contains("-") {
+                    diagnostics.warn(
+                        "'\(text)' looks like a theme token but none matches; using it as text",
+                        at: node.location,
+                        hint: available(in: theme)
+                    )
+                    return node
+                }
                 diagnostics.error(
                     "unknown theme token '\(text)'",
                     at: node.location,

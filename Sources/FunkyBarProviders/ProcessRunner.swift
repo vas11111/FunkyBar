@@ -81,6 +81,39 @@ public struct ProcessRunner: Sendable {
         schedule(completion) { $0.execute(executable: executable, arguments: arguments, environment: [:]) }
     }
 
+    private static let drainQueue = DispatchQueue(label: "funkybar.process.drain", qos: .background)
+    /// Guarded by `drainQueue`.
+    nonisolated(unsafe) private static var drains: [Int32: DispatchSourceRead] = [:]
+    /// Each drain is one descriptor held for as long as the descendant keeps
+    /// its end open. Past this many, fall back to closing.
+    static let maximumDrains = 32
+
+    /// Reads and discards whatever a run's backgrounded descendant still
+    /// writes to the inherited pipe, closing at EOF. Costs nothing while the
+    /// descendant is quiet: the source wakes only on data or EOF.
+    static func keepDraining(_ fd: Int32) {
+        drainQueue.async {
+            guard drains.count < maximumDrains else { close(fd); return }
+            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: drainQueue)
+            source.setEventHandler {
+                let count = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) {
+                    read(fd, $0.baseAddress, $0.count)
+                }
+                if count == 0 || (count < 0 && errno != EAGAIN && errno != EINTR) {
+                    drains[fd]?.cancel()
+                }
+            }
+            source.setCancelHandler {
+                close(fd)
+                drains[fd] = nil
+            }
+            drains[fd] = source
+            source.resume()
+        }
+    }
+
+    static var activeDrains: Int { drainQueue.sync { drains.count } }
+
     private func schedule(
         _ completion: @escaping @Sendable (Swift.Result<Result, Failure>) -> Void,
         _ body: @escaping @Sendable (ProcessRunner) -> Swift.Result<Result, Failure>
@@ -89,10 +122,8 @@ public struct ProcessRunner: Sendable {
         Self.slots.acquire(queueing: admission == .queue) { admitted, dropped in
             Self.queue.async {
                 guard admitted else {
-                    if dropped {
-                        FileHandle.standardError.write(Data(
-                            "funkybar: process limit reached; dropped a queued command\n".utf8))
-                    }
+                    // Reported by the caller, which knows what was dropped.
+                    _ = dropped
                     completion(.failure(.busy))
                     return
                 }
@@ -253,26 +284,37 @@ public struct ProcessRunner: Sendable {
             reap(blocking: false)
             let current = ProcessInfo.processInfo.systemUptime
 
-            // Once the direct child is gone the run is over: its status is the
-            // answer. Output still in flight gets a short grace, then the read
-            // ends close. A descendant that keeps writing after that gets
-            // EPIPE, which is the cost of not holding a click open for the
-            // lifetime of whatever it launched.
-            if let exitedAt {
-                if descriptors.allSatisfy({ $0 < 0 }) || current >= exitedAt + Self.exitGrace { break }
+            // Once the direct child exits on its own the run is over: its
+            // status is the answer. Output still in flight gets a short grace,
+            // then the read ends pass to a background drain rather than being
+            // closed. Children run with SIGPIPE at its default, so closing
+            // them killed a backgrounded program on its first write.
+            if let exitedAt, !timedOut {
+                if descriptors.allSatisfy({ $0 < 0 }) { break }
+                if current >= exitedAt + Self.exitGrace {
+                    for index in descriptors.indices where descriptors[index] >= 0 {
+                        Self.keepDraining(descriptors[index])
+                        descriptors[index] = -1
+                    }
+                    break
+                }
             }
-            // Only signal the group while the direct child is still running;
-            // after it exits, the group is the user's backgrounded program.
+            // Start signalling only while the direct child is still running;
+            // a group whose leader exited first is the user's backgrounded
+            // program. Once a timeout has begun, though, it runs to SIGKILL
+            // even if TERM already ended the shell: a member that ignores
+            // TERM otherwise survives the deadline.
             if exitedAt == nil, !timedOut, current >= deadline {
                 timedOut = true
                 kill(-pid, SIGTERM)
                 kill(pid, SIGTERM)
             }
-            if exitedAt == nil, timedOut, !sentKill, current >= deadline + 0.25 {
+            if timedOut, !sentKill, current >= deadline + 0.25 {
                 sentKill = true
                 kill(-pid, SIGKILL)
-                kill(pid, SIGKILL)
+                if exitedAt == nil { kill(pid, SIGKILL) }
             }
+            if timedOut, sentKill, exitedAt != nil, descriptors.allSatisfy({ $0 < 0 }) { break }
             // A detached descendant may keep a pipe open even after the
             // process group is gone. Do not wait indefinitely for its EOF.
             if timedOut, current >= deadline + 0.5 {
@@ -281,7 +323,7 @@ public struct ProcessRunner: Sendable {
             }
 
             var wake: Double
-            if let exitedAt { wake = exitedAt + Self.exitGrace }
+            if let exitedAt, !timedOut { wake = exitedAt + Self.exitGrace }
             else if !timedOut { wake = deadline }
             else if !sentKill { wake = deadline + 0.25 }
             else { wake = deadline + 0.5 }

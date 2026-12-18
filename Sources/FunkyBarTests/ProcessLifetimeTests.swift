@@ -100,6 +100,30 @@ let processLifetimeSuites: [Suite] = [
             t.expect(spinUntil { isGone(background) }, "the group outlived a timed-out run")
         }
 
+        s.test("a timeout still kills a TERM-ignoring member after the shell dies") { t in
+            // TERM ends the shell, which used to stop the escalation: SIGKILL
+            // was only sent while the direct child was alive.
+            let result = ProcessRunner(timeout: 0.3).runSynchronously("(trap '' TERM; exec sleep 30) & echo $!; wait")
+            guard case .success(let output) = result else { return t.fail("spawn failed") }
+            let member = pid_t(output.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            defer { if member > 0 { Darwin.kill(member, SIGKILL) } }
+            t.expect(output.timedOut)
+            t.expect(member > 0, "no pid in \(output.standardOutput)")
+            t.expect(spinUntil { isGone(member) }, "a member ignoring TERM outlived the deadline")
+        }
+
+        s.test("a backgrounded program can keep writing after the run returns") { t in
+            // The read ends were closed after the grace, and children run with
+            // SIGPIPE at its default, so the program died on its next write.
+            let result = ProcessRunner(timeout: 10).runSynchronously("(sleep 0.4; echo late; echo late >&2; exec sleep 30) & echo $!; exit 0")
+            guard case .success(let output) = result else { return t.fail("spawn failed") }
+            let background = pid_t(output.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            defer { if background > 0 { Darwin.kill(background, SIGKILL) } }
+            t.expectEqual(output.status, 0)
+            spin(for: 0.8)
+            t.expect(isAlive(background), "the backgrounded program died writing to a closed pipe")
+        }
+
         s.test("waiting on a quiet child takes no timer wakeups") { t in
             // The old loop polled every 50ms: 20 wakeups for this one second.
             for command in ["sleep 1", "exec >/dev/null 2>&1; sleep 1"] {
@@ -167,6 +191,27 @@ let processLifetimeSuites: [Suite] = [
             }
             // Spawns at 0, .05, .15, .35, .75; the next would be at 1.55.
             t.expect((3 ... 6).contains(count), "\(count) runs in 1.2s")
+        }
+
+        s.test("restartIfWaiting cuts a long backoff short") { t in
+            // A cold start (bar before AeroSpace) backs off for minutes; a
+            // successful poll uses this to bring the stream back at once.
+            let (kicked, count, afterStop) = MainActor.assumeIsolated { () -> (Bool, Int, Bool) in
+                let lines = Lines()
+                let policy = StreamingProcess.RestartPolicy(initialDelay: 30, maximumDelay: 60, healthyUptime: 10)
+                let stream = StreamingProcess(executable: "/bin/sh", arguments: ["-c", "echo x"],
+                                              restart: policy) { lines.values.append($0) }
+                stream.start()
+                _ = spinUntil { lines.values.count == 1 }
+                spin(for: 0.2)
+                let kicked = stream.restartIfWaiting()
+                _ = spinUntil { lines.values.count == 2 }
+                stream.stop()
+                return (kicked, lines.values.count, stream.restartIfWaiting())
+            }
+            t.expect(kicked, "no restart was pending")
+            t.expectEqual(count, 2)
+            t.expect(!afterStop, "a stopped stream restarted")
         }
 
         s.test("a source that stayed up restarts promptly") { t in

@@ -178,6 +178,19 @@ let coreDiagnosticsRegressionTests = Suite("Core regressions: tokens and diagnos
         t.expectEqual(item.label.color, try Color.parse("#112233").get())
     }
 
+    s.test("an unresolved name with '-' stays text and only warns") { t in
+        // Allowing '-' in tokens made "$HOME-dir" an unknown token, an error
+        // that refused a config which loaded before.
+        let outcome = try decode("""
+        [[item]]
+        id = "x"
+        label = { text = "$HOME-dir" }
+        """)
+        t.expectEqual(outcome.diagnostics.items.filter { $0.severity == .error }.count, 0)
+        t.expectEqual(outcome.diagnostics.items.filter { $0.severity == .warning }.count, 1)
+        t.expectEqual(outcome.config.item(withID: "x")?.label.template.source, "$HOME-dir")
+    }
+
     s.test("literal and template strings that start with '$' are not tokens") { t in
         let outcome = try decode("""
         [theme]
@@ -355,8 +368,11 @@ let coreLayoutRegressionTests = Suite("Core regressions: ids and geometry") { s 
         // declared template "a.b".
         let nodes = ConfigResolver.resolve(
             config, inputs: .init(repeats: ["a": ["b.c", "b", "x"], "a.b": ["c", "d"]]))
-        // One survivor is placed as a bare item, not an implicit group.
-        t.expectEqual(flatIDs(nodes), ["a", "a.b.c", "a.x", "a.b.d"])
+        // "a.b.c" belongs to the longer template "a.b", the owner
+        // item(withID:) would route its clicks to, so "a" keeps only "a.x",
+        // which is placed as a bare item rather than an implicit group.
+        t.expectEqual(flatIDs(nodes), ["a.x", "a.b", "a.b.c", "a.b.d"])
+        t.expectEqual(config.item(withID: "a.b.c")?.templateID, "a.b")
     }
 
     s.test("item(withID:) prefers the longest dynamic template") { t in
@@ -468,6 +484,23 @@ let coreLayoutRegressionTests = Suite("Core regressions: ids and geometry") { s 
         t.expect(frame.frame.width >= 0 && frame.frame.height >= 0, "\(frame.frame)")
         t.expect(frame.background.width >= 0 && frame.background.height >= 0, "\(frame.background)")
         t.expect(frame.frame.minX.isFinite && frame.frame.minY.isFinite)
+    }
+
+    s.test("negative padding still pulls the next item left") { t in
+        // Clamping measured widths at zero removed the overlap configs build
+        // with negative padding.
+        var a = ResolvedItem(id: "a")
+        a.label = "ab"
+        a.labelFont = layoutFont
+        a.padding = Insets(top: 0, leading: -50, bottom: 0, trailing: -50)
+        var b = ResolvedItem(id: "b")
+        b.label = "cd"
+        b.labelFont = layoutFont
+        let layout = LayoutEngine.layout(nodes: [.item(a), .item(b)], bar: BarConfig(), width: 500,
+                                         measuring: layoutMeasurer)
+        let first = try t.require(layout.item("a"))
+        let second = try t.require(layout.item("b"))
+        t.expect(second.frame.origin.x < first.frame.origin.x, "\(first.frame) then \(second.frame)")
     }
 
     s.test("a popup on a screen narrower than its gap stays finite") { t in

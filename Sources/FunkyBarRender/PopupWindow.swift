@@ -243,8 +243,12 @@ import ImageIO
                 return (background, icon, label)
             }()
 
-            for layer in [layers.background, layers.icon, layers.label] as [CALayer] {
+            for layer in [layers.background, layers.icon, layers.label] as [CALayer]
+                where layer.contentsScale != contentsScale {
+                // TextLayer's setters skip unchanged values now, so nothing
+                // else invalidates a row whose only change is the scale.
                 layer.contentsScale = contentsScale
+                layer.setNeedsDisplay()
             }
 
             layers.background.frame = layout.frame

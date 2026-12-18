@@ -242,11 +242,14 @@ public enum LayoutEngine {
         case .fixed(let value): width = value
         }
 
-        // Negative padding is legal and can exceed the content; clamp rather
-        // than hand the render layer an inside-out rect.
+        // Deliberately signed. Negative padding that exceeds the content pulls
+        // the next item left, which configs use to overlap items, and the
+        // frame still hit-tests after standardisation. Clamping at zero broke
+        // both. The infinite and NaN widths this once guarded against are
+        // ruled out by the config's length limits.
         return Measured(
-            width: max(0, width),
-            height: max(0, contentHeight + item.padding.vertical),
+            width: width,
+            height: contentHeight + item.padding.vertical,
             margin: item.margin,
             iconSize: iconSize,
             labelSize: labelSize,

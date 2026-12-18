@@ -93,7 +93,11 @@ public enum ConfigResolver {
         out.reserveCapacity(expansion.count)
         for value in expansion {
             let id = "\(item.id).\(value)"
-            guard !config.declares(id), generated.insert(id).inserted else { continue }
+            // Also skip an id another, longer template owns: lookups would send
+            // its clicks and popups to that template, not this one.
+            guard !config.declares(id),
+                  config.dynamicTemplateID(for: id) == item.id,
+                  generated.insert(id).inserted else { continue }
 
             var clone = item
             clone.id = id

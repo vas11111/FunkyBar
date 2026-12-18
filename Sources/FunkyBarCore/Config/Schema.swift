@@ -477,6 +477,10 @@ public struct Config: Equatable, Sendable {
     /// Longest wins, so with templates `ws` and `ws.extra`, `ws.extra.1` is a
     /// clone of `ws.extra`. Split on scalars: a value that starts with a
     /// combining mark fuses with the '.' into one Character.
+    /// The dynamic template that owns a generated id, by the same longest-
+    /// prefix rule `item(withID:)` uses.
+    func dynamicTemplateID(for id: String) -> String? { dynamicTemplate(for: id)?.templateID }
+
     private func dynamicTemplate(for id: String) -> (slot: IDIndex.Slot, templateID: String, value: String)? {
         guard !index.dynamic.isEmpty else { return nil }
         let scalars = id.unicodeScalars
