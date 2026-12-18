@@ -503,8 +503,92 @@ let coreLayoutRegressionTests = Suite("Core regressions: ids and geometry") { s 
     }
 }
 
+/// Counts calls through to a fixed-advance measurer.
+private final class CountingMeasurer: TextMeasuring, @unchecked Sendable {
+    private let base = FixedAdvanceMeasurer(advanceRatio: 0.5, lineHeightRatio: 1.0)
+    private let lock = NSLock()
+    private var count = 0
+
+    var calls: Int { lock.lock(); defer { lock.unlock() }; return count }
+
+    func size(of text: String, font: FontSpec) -> CGSize {
+        lock.lock(); count += 1; lock.unlock()
+        return base.size(of: text, font: font)
+    }
+}
+
+private func textItem(_ id: String, icon: String = "", label: String = "",
+                      position: Position = .left) -> ResolvedItem {
+    var item = ResolvedItem(id: id, position: position)
+    item.icon = icon
+    item.label = label
+    item.iconFont = layoutFont
+    item.labelFont = layoutFont
+    return item
+}
+
+let corePerfRegressionTests = Suite("Core regressions: layout cost") { s in
+
+    s.test("layout measures each icon and label exactly once") { t in
+        // 10 non-empty texts, one empty bare item, one empty group child.
+        // Before carrying sizes in Measured this made 20 calls.
+        let nodes: [ResolvedNode] = [
+            .item(textItem("a", icon: "A", label: "alpha")),
+            .item(textItem("b", label: "beta", position: .center)),
+            .item(textItem("c", icon: "C", label: "gamma", position: .right)),
+            .item(textItem("empty")),
+            .group(ResolvedGroup(id: "g", position: .right, spacing: 2, items: [
+                textItem("g1", icon: "1", label: "one", position: .right),
+                textItem("g2", icon: "2", label: "two", position: .right),
+                textItem("g3", icon: "3", position: .right),
+                textItem("g4", position: .right),
+            ])),
+        ]
+        let counting = CountingMeasurer()
+        let counted = LayoutEngine.layout(nodes: nodes, bar: BarConfig(), width: 1000, measuring: counting)
+        t.expectEqual(counting.calls, 10, "measurer calls per layout")
+
+        // Same geometry as measuring through the plain measurer.
+        let plain = LayoutEngine.layout(nodes: nodes, bar: BarConfig(), width: 1000, measuring: layoutMeasurer)
+        t.expectEqual(counted, plain)
+        t.expectEqual(counted.group("g")?.itemIDs, ["g1", "g2", "g3"])
+    }
+}
+
+let coreResolvePathTests = Suite("Core regressions: image path resolution") { s in
+
+    s.test("the image path fast path matches expandingTildeInPath") { t in
+        for path in ["icons/a.png", "/abs/a.png", "~/a.png", "~", "icons//a.png", "/a/b/",
+                     "a/./b.png", "x~/y.png", "", "a/../b.png", "a..b.png"] {
+            var config = ItemConfig(id: "x")
+            config.style.image = ImageSpec(path: Template(path))
+            let resolved = ItemResolver.resolve(config).style.image?.resolvedPath
+            let expected: String? = path.containsDotDotComponent ? nil : (path as NSString).expandingTildeInPath
+            t.expectEqual(resolved, expected, path)
+        }
+    }
+
+    s.test("resolver values inject repeat fields once and keep provider values") { t in
+        var clone = ItemConfig(id: "ws.2")
+        clone.repeatValue = "2"
+        clone.repeatTemplateID = "ws"
+        clone.repeatSource = .dynamic("workspace")
+        let fields = ConfigResolver.values(
+            for: clone, inputs: .init(values: ["ws": ["a": "1", "workspace": "W"], "ws.2": ["b": "2"]]))
+        t.expectEqual(fields, ["a": "1", "b": "2", "workspace": "W", "repeat": "2"])
+        let own = ConfigResolver.values(for: ItemConfig(id: "x"), inputs: .init(values: ["x": ["k": "v"]]))
+        t.expectEqual(own, ["k": "v"])
+    }
+}
+
+private extension String {
+    var containsDotDotComponent: Bool { (self as NSString).pathComponents.contains("..") }
+}
+
 let coreRegressionSuites: [Suite] = [
+    coreResolvePathTests,
     coreTOMLRegressionTests,
     coreDiagnosticsRegressionTests,
     coreLayoutRegressionTests,
+    corePerfRegressionTests,
 ]

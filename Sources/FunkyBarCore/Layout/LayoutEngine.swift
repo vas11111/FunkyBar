@@ -57,7 +57,8 @@ public enum ResolvedNode: Equatable, Sendable {
     var isEmpty: Bool {
         switch self {
         case .item(let item):   item.isEmpty
-        case .group(let group): !group.drawing || group.visibleItems.isEmpty
+        // `contains` rather than `visibleItems.isEmpty`: no array is built.
+        case .group(let group): !group.drawing || !group.items.contains { !$0.isEmpty }
         }
     }
 }
@@ -166,7 +167,6 @@ public enum LayoutEngine {
                     measured: size,
                     originX: cursor,
                     bar: bar,
-                    measuring: measuring,
                     items: &items,
                     groups: &groups
                 )
@@ -179,12 +179,20 @@ public enum LayoutEngine {
 
     // MARK: - Measurement
 
+    /// Everything placement needs, so it never measures or filters again.
+    ///
+    /// Placement used to re-measure every icon and label and re-filter each
+    /// group's visible items, doubling the text-measuring calls per layout.
     struct Measured {
         var width: Double
         var height: Double
         var margin: Insets
-        /// Per-child measurements, for groups.
+        var iconSize: CGSize = .zero
+        var labelSize: CGSize = .zero
+        /// Per-child measurements, for groups, paired with `childIndices`.
         var children: [Measured]
+        /// Indices into the group's `items` of the children that draw.
+        var childIndices: [Int] = []
 
         var outerWidth: Double { width + margin.horizontal }
     }
@@ -194,7 +202,8 @@ public enum LayoutEngine {
         case .item(let item):
             return measure(item, measuring: measuring)
         case .group(let group):
-            let children = group.visibleItems.map { measure($0, measuring: measuring) }
+            let childIndices = group.items.indices.filter { !group.items[$0].isEmpty }
+            let children = childIndices.map { measure(group.items[$0], measuring: measuring) }
 
             // A group's box includes its children's outer margins. Measured
             // from sketchybar's own item windows: the workspaces bracket sits
@@ -210,7 +219,8 @@ public enum LayoutEngine {
                 width: max(0, childrenWidth + group.padding.horizontal),
                 height: max(0, childrenHeight + group.padding.vertical),
                 margin: group.margin,
-                children: children
+                children: children,
+                childIndices: childIndices
             )
         }
     }
@@ -238,6 +248,8 @@ public enum LayoutEngine {
             width: max(0, width),
             height: max(0, contentHeight + item.padding.vertical),
             margin: item.margin,
+            iconSize: iconSize,
+            labelSize: labelSize,
             children: []
         )
     }
@@ -249,13 +261,12 @@ public enum LayoutEngine {
         measured: Measured,
         originX: Double,
         bar: BarConfig,
-        measuring: any TextMeasuring,
         items: inout [ItemFrame],
         groups: inout [GroupFrame]
     ) {
         switch node {
         case .item(let item):
-            items.append(placeItem(item, measured: measured, originX: originX, bar: bar, measuring: measuring))
+            items.append(placeItem(item, measured: measured, originX: originX, bar: bar))
 
         case .group(let group):
             let centerY = bar.height / 2
@@ -269,11 +280,10 @@ public enum LayoutEngine {
             var cursor = originX + group.padding.leading
             var childIDs: [String] = []
 
-            for (child, childSize) in zip(group.visibleItems, measured.children) {
+            for (index, childSize) in zip(measured.childIndices, measured.children) {
+                let child = group.items[index]
                 cursor += childSize.margin.leading
-                items.append(
-                    placeItem(child, measured: childSize, originX: cursor, bar: bar, measuring: measuring)
-                )
+                items.append(placeItem(child, measured: childSize, originX: cursor, bar: bar))
                 childIDs.append(child.id)
                 cursor += childSize.width + childSize.margin.trailing + group.spacing
             }
@@ -293,8 +303,7 @@ public enum LayoutEngine {
         _ item: ResolvedItem,
         measured: Measured,
         originX: Double,
-        bar: BarConfig,
-        measuring: any TextMeasuring
+        bar: BarConfig
     ) -> ItemFrame {
         let centerY = bar.height / 2 + item.offset.y
         let frame = CGRect(
@@ -309,7 +318,7 @@ public enum LayoutEngine {
         var labelRect = CGRect.zero
 
         if item.hasIcon {
-            let size = measuring.size(of: item.icon, font: item.iconFont)
+            let size = measured.iconSize
             iconRect = CGRect(
                 x: cursor + item.iconPadding.leading + item.iconOffset.x,
                 y: frame.midY - size.height / 2 + item.iconOffset.y,
@@ -320,7 +329,7 @@ public enum LayoutEngine {
         }
 
         if item.hasLabel {
-            let size = measuring.size(of: item.label, font: item.labelFont)
+            let size = measured.labelSize
             labelRect = CGRect(
                 x: cursor + item.labelPadding.leading + item.labelOffset.x,
                 y: frame.midY - size.height / 2 + item.labelOffset.y,

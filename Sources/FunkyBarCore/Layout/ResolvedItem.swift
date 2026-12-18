@@ -74,8 +74,11 @@ public enum ItemResolver {
     ) -> ResolvedItem {
         var values = values
         // `{repeat}` addresses the loop value, so a repeated item can key an
-        // image path or a provider channel off it.
-        if let repeatValue = item.repeatValue {
+        // image path or a provider channel off it. ConfigResolver.values has
+        // usually injected these already; only write when something is
+        // missing, since the write is what forces a copy of the dictionary.
+        if let repeatValue = item.repeatValue,
+           values["repeat"] != repeatValue || values["workspace"] == nil {
             values["repeat"] = repeatValue
             if values["workspace"] == nil { values["workspace"] = repeatValue }
         }
@@ -119,9 +122,19 @@ public enum ItemResolver {
             // A template can interpolate a provider value, and those are not
             // all trustworthy: a workspace named `../../../secret` would
             // otherwise point the bar at an arbitrary file.
-            image.resolvedPath = rendered.containsUpwardTraversal
-                ? nil
-                : (rendered as NSString).expandingTildeInPath
+            //
+            // Both checks are skipped when they cannot apply: this runs for
+            // every image item on every rebuild, and the NSString bridges
+            // dominated it.
+            if rendered.contains("..") && rendered.containsUpwardTraversal {
+                image.resolvedPath = nil
+            } else if rendered.hasPrefix("~") || rendered.contains("//") || rendered.hasSuffix("/") {
+                // expandingTildeInPath also collapses "//" and drops a
+                // trailing "/"; keep those paths on it so output is unchanged.
+                image.resolvedPath = (rendered as NSString).expandingTildeInPath
+            } else {
+                image.resolvedPath = rendered
+            }
             out.style.image = image
         }
 

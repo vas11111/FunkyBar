@@ -77,7 +77,7 @@ public enum ConfigResolver {
         inputs: Inputs,
         generated: inout Set<String>
     ) -> [ResolvedItem] {
-        guard case .dynamic(let field)? = item.repeatSource else {
+        guard case .dynamic? = item.repeatSource else {
             return [ItemResolver.resolve(item, values: values(for: item, inputs: inputs),
                                          stateName: inputs.states[item.id])]
         }
@@ -100,8 +100,8 @@ public enum ConfigResolver {
             clone.repeatValue = value
             clone.repeatTemplateID = item.id
 
-            var fields = values(for: clone, inputs: inputs)
-            if fields[field] == nil { fields[field] = value }
+            // values(for:) already injects `field`, `repeat` and `workspace`.
+            let fields = values(for: clone, inputs: inputs)
 
             out.append(ItemResolver.resolve(
                 clone,
@@ -119,7 +119,11 @@ public enum ConfigResolver {
         if item.repeatValue != nil {
             base = inputs.values[item.templateID] ?? [:]
         }
-        base.merge(inputs.values[item.id] ?? [:]) { _, new in new }
+        // Merging an empty or absent dictionary still forced a copy of
+        // `base`; share the storage instead where there is nothing to merge.
+        if let own = inputs.values[item.id], !own.isEmpty {
+            if base.isEmpty { base = own } else { base.merge(own) { _, new in new } }
+        }
         if let repeatValue = item.repeatValue {
             base["repeat"] = repeatValue
             if base["workspace"] == nil { base["workspace"] = repeatValue }
