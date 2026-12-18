@@ -35,9 +35,43 @@ public struct TOMLParser {
     }
 
     /// Parses `source` into a table, or throws the first structural error found.
+    ///
+    /// Strict TOML 1.0.
     public static func parse(_ source: String) throws -> TOMLTable {
         var parser = TOMLParser(source)
         return try parser.run()
+    }
+
+    /// Parses `source` the way the bar loads configs: forms that break TOML
+    /// 1.0 but that the earlier parser accepted still load, each reported in
+    /// `warnings`, so a config that worked is never refused by an upgrade.
+    ///
+    /// Deliberately lenient, as sketchybar is: a bad line there prints an
+    /// error and the rest of the config still applies. Covered: leading
+    /// zeros, signs on hex/octal/binary, stray underscores, `.5`, `\0`, raw
+    /// control characters, and the table/dotted-key merges the earlier parser
+    /// performed. Genuine syntax errors still throw.
+    public static func parse(_ source: String, warnings: inout [ConfigDiagnostic]) throws -> TOMLTable {
+        var parser = TOMLParser(source)
+        parser.leniency = Leniency()
+        defer { warnings.append(contentsOf: parser.leniency?.warnings ?? []) }
+        return try parser.run()
+    }
+
+    /// Collects what lenient parsing let through. A class so the parser's
+    /// non-mutating helpers can record into it.
+    private final class Leniency {
+        var warnings: [ConfigDiagnostic] = []
+    }
+    private var leniency: Leniency?
+
+    /// In strict mode throws `message`; in lenient mode records it as a
+    /// warning, saying what was done instead, and returns.
+    private func tolerate(_ message: String, at location: SourceLocation, instead: String) throws {
+        guard let leniency else { throw diagnostic(message, at: location) }
+        leniency.warnings.append(ConfigDiagnostic(
+            severity: .warning, message: message, location: location,
+            hint: "\(instead); this is not valid TOML, so other tools may reject the file"))
     }
 
     // MARK: - Builders
@@ -165,6 +199,13 @@ public struct TOMLParser {
                 existing.origin = .header
                 existing.location = start
                 return existing
+            case .dotted where leniency != nil:
+                // The earlier parser merged these; lenient loading still does.
+                try tolerate(
+                    "table '\(key)' was already defined with dotted keys and cannot be redefined with a header",
+                    at: keyLocation, instead: "merged into the existing table")
+                existing.origin = .header
+                return existing
             case .dotted:
                 // `[t]` / `b.c = 1` / `[t.b]` used to merge silently.
                 throw diagnostic(
@@ -269,6 +310,11 @@ public struct TOMLParser {
                     // the first definition. Mark it, so a later [header] for
                     // the same table is rejected as a redefinition.
                     existing.origin = .dotted
+                // `where` binds only to the last pattern, so it is repeated.
+                case .header where leniency != nil, .arrayElement where leniency != nil:
+                    try tolerate(
+                        "table '\(key)' was defined by a [header], so a dotted key cannot add to it",
+                        at: keyLocation, instead: "added to that table")
                 case .header, .arrayElement:
                     throw diagnostic(
                         "table '\(key)' was defined by a [header], so a dotted key cannot add to it",
@@ -277,6 +323,13 @@ public struct TOMLParser {
                     )
                 }
                 target = existing
+
+            case .tableArray(let elements) where leniency != nil && !elements.isEmpty:
+                try tolerate(
+                    "'\(key)' is an array of tables, so a dotted key cannot add to it",
+                    at: keyLocation, instead: "added to its last [[\(key)]] element")
+                target = elements[elements.count - 1]
+                continue
 
             case .tableArray:
                 throw diagnostic(
@@ -525,8 +578,18 @@ public struct TOMLParser {
         case .double(let value):
             return TOMLNode(.double(value), at: start)
         case .invalid(let reason, let hint):
+            if leniency != nil, let legacy = Self.legacyNumber(token) {
+                try tolerate("'\(token)' is not a valid TOML number: \(reason)", at: start,
+                             instead: "read as \(legacy.description)")
+                return TOMLNode(legacy.value, at: start)
+            }
             throw diagnostic("'\(token)' is not a valid value: \(reason)", at: start, hint: hint)
         case .notANumber:
+            if leniency != nil, let legacy = Self.legacyNumber(token) {
+                try tolerate("'\(token)' is not a valid TOML number", at: start,
+                             instead: "read as \(legacy.description)")
+                return TOMLNode(legacy.value, at: start)
+            }
             throw diagnostic(
                 "'\(token)' is not a valid value",
                 at: start,
@@ -632,6 +695,11 @@ public struct TOMLParser {
     /// invisible in an editor, so a pasted one is never what the user meant.
     private func rejectControlCharacter(_ c: Unicode.Scalar, allowNewline: Bool) throws {
         guard Self.isForbiddenControl(c), !(allowNewline && c == "\n") else { return }
+        if leniency != nil {
+            return try tolerate(
+                "control character U+\(String(format: "%04X", c.value)) is not allowed in a string",
+                at: location(), instead: "kept as is")
+        }
         throw diagnostic(
             "control character U+\(String(format: "%04X", c.value)) is not allowed in a string",
             at: location(),
@@ -656,11 +724,15 @@ public struct TOMLParser {
         case "r":  return "\r"
         case "\"": return "\""
         case "\\": return "\\"
-        // No `\0` or `\e`: neither is in TOML 1.0.
+        // No `\0` or `\e`: neither is in TOML 1.0. The earlier parser took
+        // `\0`, so lenient loading still does.
         case "b":  return "\u{08}"
         case "f":  return "\u{0C}"
         case "u":  return try parseUnicodeEscape(digits: 4, start: start)
         case "U":  return try parseUnicodeEscape(digits: 8, start: start)
+        case "0" where leniency != nil:
+            try tolerate("'\\0' is not a TOML escape", at: start, instead: "read as U+0000")
+            return "\u{00}"
         default:
             throw diagnostic("unknown escape sequence '\\\(c)'", at: start)
         }
@@ -691,6 +763,37 @@ public struct TOMLParser {
         /// Number-shaped, but breaks a TOML rule.
         case invalid(String, hint: String?)
         case notANumber
+    }
+
+    /// How the parser before the TOML 1.0 grammar read a number token, for
+    /// lenient loading only: strip every underscore, allow a sign anywhere
+    /// before a 0x/0o/0b prefix, and fall back to `Double(_:)` for anything
+    /// with a '.' or exponent. Kept verbatim in behaviour, including its
+    /// quirks (`0123` is decimal 123, not octal), because the point is that a
+    /// config which loaded before reads the same now.
+    private static func legacyNumber(_ token: String) -> (value: TOMLValue, description: String)? {
+        var text = token.replacingOccurrences(of: "_", with: "")
+        let floatText = text
+        var sign = 1
+        if text.hasPrefix("-") { sign = -1; text.removeFirst() }
+        else if text.hasPrefix("+") { text.removeFirst() }
+        if !text.isEmpty {
+            var radix = 10
+            if text.hasPrefix("0x") { radix = 16; text.removeFirst(2) }
+            else if text.hasPrefix("0o") { radix = 8; text.removeFirst(2) }
+            else if text.hasPrefix("0b") { radix = 2; text.removeFirst(2) }
+            if !text.isEmpty, let magnitude = UInt64(text, radix: radix) {
+                if sign < 0, magnitude == UInt64(Int.max) + 1 { return (.integer(Int.min), "\(Int.min)") }
+                if magnitude <= UInt64(Int.max) {
+                    let value = sign * Int(magnitude)
+                    return (.integer(value), "\(value)")
+                }
+            }
+        }
+        guard floatText.contains(where: { $0 == "." || $0 == "e" || $0 == "E" }),
+              !floatText.lowercased().hasPrefix("0x"),
+              let value = Double(floatText) else { return nil }
+        return (.double(value), "\(value)")
     }
 
     /// Classifies a bare token against the TOML 1.0 number grammar.
@@ -982,10 +1085,9 @@ public struct TOMLParser {
     private mutating func skipComment() throws {
         while let c = peek(), c != "\n" {
             if Self.isForbiddenControl(c) {
-                throw diagnostic(
+                try tolerate(
                     "control character U+\(String(format: "%04X", c.value)) is not allowed in a comment",
-                    at: location()
-                )
+                    at: location(), instead: "ignored with the rest of the comment")
             }
             advance()
         }

@@ -79,7 +79,9 @@ if arguments.contains("--check") {
     var source = ""
     do {
         source = try ConfigFile.read(configPath)
-        let outcome = ConfigDecoder.decode(try TOMLParser.parse(source))
+        var parserWarnings: [ConfigDiagnostic] = []
+        let table = try TOMLParser.parse(source, warnings: &parserWarnings)
+        let outcome = ConfigDecoder.decode(table, parserWarnings: parserWarnings)
         if !outcome.diagnostics.isEmpty {
             print(outcome.diagnostics.render(path: configPath, source: source), terminator: "")
         }

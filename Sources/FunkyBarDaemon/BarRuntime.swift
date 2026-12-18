@@ -82,8 +82,9 @@ final class BarRuntime {
 
         let source = try ConfigFile.read(path)
         let table: TOMLTable
+        var parserWarnings: [ConfigDiagnostic] = []
         do {
-            table = try TOMLParser.parse(source)
+            table = try TOMLParser.parse(source, warnings: &parserWarnings)
         } catch let diagnostics as ConfigDiagnostics {
             FileHandle.standardError.write(
                 Data(diagnostics.render(path: path, source: source).utf8)
@@ -91,7 +92,7 @@ final class BarRuntime {
             throw diagnostics
         }
 
-        let outcome = ConfigDecoder.decode(table)
+        let outcome = ConfigDecoder.decode(table, parserWarnings: parserWarnings)
         if !outcome.diagnostics.isEmpty {
             FileHandle.standardError.write(
                 Data(outcome.diagnostics.render(path: path, source: source).utf8)

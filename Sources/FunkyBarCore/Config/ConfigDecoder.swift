@@ -15,8 +15,10 @@ public enum ConfigDecoder {
 
     private static let rootKeys: Set<String> = ["bar", "theme", "defaults", "item", "group"]
 
-    public static func decode(_ root: TOMLTable) -> Outcome {
-        var diagnostics = ConfigDiagnostics()
+    /// `parserWarnings` are what lenient parsing let through, reported with
+    /// the decoder's own diagnostics.
+    public static func decode(_ root: TOMLTable, parserWarnings: [ConfigDiagnostic] = []) -> Outcome {
+        var diagnostics = ConfigDiagnostics(parserWarnings)
         let resolved = TokenResolver.resolve(root, diagnostics: &diagnostics)
 
         let sink = DiagnosticSink()
@@ -164,11 +166,12 @@ public enum ConfigDecoder {
         if let offset = reader.offset("offset") { spec.offset = offset }
         if let max = reader.int("max_chars") {
             // 0 means no limit, as in sketchybar; a negative cap means nothing
-            // and used to be ignored without a word.
+            // and used to be ignored without a word. A warning, not an error:
+            // configs that loaded before must still load.
             if max < 0 {
-                reader.sink.error("'\(reader.path).max_chars' must not be negative, got \(max)",
-                                  at: reader.table["max_chars"]?.location ?? reader.location,
-                                  hint: "use 0 for no limit")
+                reader.sink.warn("'\(reader.path).max_chars' must not be negative, got \(max)",
+                                 at: reader.table["max_chars"]?.location ?? reader.location,
+                                 hint: "treated as no limit; use 0 to say so")
             } else {
                 spec.maxCharacters = max == 0 ? nil : max
             }
@@ -313,10 +316,19 @@ public enum ConfigDecoder {
         if let actions = reader.child("on_click") { item.actions = decodeActions(actions) }
         if let states = reader.child("states") { item.states = decodeStates(states) }
         if reader.isTable("popup"), let popup = reader.child("popup") { item.popup = decodePopup(popup) }
-        // `popup = "hovr"` used to fall back to .click silently.
-        else if let trigger = reader.enumeration("popup", as: PopupSpec.Trigger.self) {
+        // `popup = "hovr"` used to fall back to .click silently. It still
+        // falls back, so the config loads, but now says so.
+        else if let text = reader.string("popup") {
             var spec = PopupSpec()
-            spec.trigger = trigger
+            if let trigger = PopupSpec.Trigger(rawValue: text) {
+                spec.trigger = trigger
+            } else {
+                let options = PopupSpec.Trigger.allCases.map { "\"\($0.rawValue)\"" }.joined(separator: ", ")
+                reader.sink.warn("'\(reader.path).popup' is not one of the allowed values: \"\(text)\"",
+                                 at: reader.table["popup"]?.location ?? reader.location,
+                                 hint: "opening on click; expected one of \(options)")
+                spec.trigger = .click
+            }
             item.popup = spec
         }
 

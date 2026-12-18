@@ -155,6 +155,110 @@ let coreTOMLRegressionTests = Suite("Core regressions: TOML grammar") { s in
     }
 }
 
+/// Parses leniently, as the bar loads configs, and returns the table with the
+/// warning messages.
+private func lenient(_ t: TestContext, _ source: String,
+                     file: String = #fileID, line: UInt = #line) throws -> (TOMLTable, [String]) {
+    var warnings: [ConfigDiagnostic] = []
+    do {
+        let table = try TOMLParser.parse(source, warnings: &warnings)
+        t.expect(warnings.allSatisfy { $0.severity == .warning }, "\(warnings)", file: file, line: line)
+        return (table, warnings.map(\.message))
+    } catch {
+        t.fail("expected \(source.debugDescription) to load leniently, got \(error)", file: file, line: line)
+        throw error
+    }
+}
+
+let coreLenientLoadingTests = Suite("Core regressions: lenient loading") { s in
+    // Each form here is refused by strict parse(_:) (see the grammar suite)
+    // but loaded before the TOML 1.0 grammar landed, so the bar still loads
+    // it, with one warning each, as sketchybar keeps going past a bad line.
+
+    s.test("non-1.0 numbers load as the earlier parser read them") { t in
+        let cases: [(String, TOMLValue)] = [
+            ("a = 0123\n", .integer(123)),
+            ("a = 00\n", .integer(0)),
+            ("a = 0_1\n", .integer(1)),
+            ("a = 1_\n", .integer(1)),
+            ("a = 1__0\n", .integer(10)),
+            ("a = -0x10\n", .integer(-16)),
+            ("a = +0o7\n", .integer(7)),
+            ("a = .5\n", .double(0.5)),
+            ("a = 5.\n", .double(5)),
+            ("a = 1.e5\n", .double(100_000)),
+            // UInt64("+5") accepts the sign, so the earlier parser read -5.
+            ("a = -+5\n", .integer(-5)),
+            ("a = 1e_5\n", .double(100_000)),
+        ]
+        for (source, expected) in cases {
+            let (table, warnings) = try lenient(t, source)
+            t.expectEqual(value(table), expected, source)
+            t.expectEqual(warnings.count, 1, "\(source): \(warnings)")
+            t.expectContains(warnings.first ?? "", "not a valid TOML number")
+        }
+        // Valid numbers produce no warning.
+        let (table, warnings) = try lenient(t, "a = 1_000\nb = 0xff\nc = 0.5\n")
+        t.expectEqual(warnings, [])
+        t.expectEqual(value(table, "b"), .integer(255))
+    }
+
+    s.test("numbers no parser could read are still errors") { t in
+        for source in ["a = 1e\n", "a = 0x\n", "a = 99999999999999999999\n", "a = 0b102\n", "a = 1.2.3\n"] {
+            var warnings: [ConfigDiagnostic] = []
+            try t.expectThrows({ _ = try TOMLParser.parse(source, warnings: &warnings) }, source)
+        }
+    }
+
+    s.test("\\0 and raw control characters load with a warning") { t in
+        let (nul, nulWarnings) = try lenient(t, "a = \"x\\0y\"\n")
+        t.expectEqual(stringValue(nul), "x\u{00}y")
+        t.expectEqual(nulWarnings.count, 1)
+        let (raw, rawWarnings) = try lenient(t, "a = \"x\u{01}y\" # c\u{01}\n")
+        t.expectEqual(stringValue(raw), "x\u{01}y")
+        t.expectEqual(rawWarnings.count, 2, "\(rawWarnings)")
+        t.expect(rawWarnings.allSatisfy { $0.contains("control character") }, "\(rawWarnings)")
+        // `\e` was never accepted, so it stays an error.
+        var warnings: [ConfigDiagnostic] = []
+        try t.expectThrows({ _ = try TOMLParser.parse("a = \"\\e\"\n", warnings: &warnings) }, "\\e")
+    }
+
+    s.test("dotted-key and header tables merge as they used to") { t in
+        let (reopened, w1) = try lenient(t, "a.b = 1\n[a]\nc = 2\n")
+        guard case .table(let a)? = reopened["a"]?.value else { return t.fail("a missing") }
+        t.expectEqual(a.keys, ["b", "c"])
+        t.expectEqual(w1.count, 1)
+
+        let (intoHeader, w2) = try lenient(t, "[a.b]\nx = 1\n[a]\nb.c = 1\n")
+        guard case .table(let a2)? = intoHeader["a"]?.value, case .table(let b)? = a2["b"]?.value else {
+            return t.fail("a.b missing")
+        }
+        t.expectEqual(b.keys, ["x", "c"])
+        t.expectEqual(w2.count, 1)
+
+        let (intoArray, w3) = try lenient(t, "[[a.b]]\nx = 1\n[[a.b]]\nx = 2\n[a]\nb.y = 3\n")
+        guard case .table(let a3)? = intoArray["a"]?.value, case .array(let elements)? = a3["b"]?.value,
+              elements.count == 2, case .table(let last) = elements[1].value else {
+            return t.fail("a.b elements missing")
+        }
+        t.expectEqual(last.keys, ["x", "y"], "the dotted key lands on the last element")
+        t.expectEqual(w3.count, 1)
+
+        // A real redefinition is still an error.
+        var warnings: [ConfigDiagnostic] = []
+        try t.expectThrows({ _ = try TOMLParser.parse("[a]\nx = 1\n[a]\ny = 2\n", warnings: &warnings) }, "[a] twice")
+    }
+
+    s.test("parser warnings reach the decoder's diagnostics") { t in
+        var warnings: [ConfigDiagnostic] = []
+        let table = try TOMLParser.parse("[bar]\nheight = 032\n", warnings: &warnings)
+        let outcome = ConfigDecoder.decode(table, parserWarnings: warnings)
+        t.expectEqual(outcome.diagnostics.errors.count, 0)
+        t.expectEqual(outcome.diagnostics.warnings.count, 1)
+        t.expectEqual(outcome.config.bar.height, 32)
+    }
+}
+
 private func decode(_ source: String) throws -> ConfigDecoder.Outcome {
     ConfigDecoder.decode(try TOMLParser.parse(source))
 }
@@ -259,15 +363,20 @@ let coreDiagnosticsRegressionTests = Suite("Core regressions: tokens and diagnos
         t.expectEqual(messages(outcome.diagnostics.warnings), ["unknown key 'item[0].format'"])
     }
 
-    s.test("a misspelt popup trigger is an error, not a click popup") { t in
+    s.test("a misspelt popup trigger warns and falls back to a click popup") { t in
+        // It used to fall back silently; it still falls back, so the config
+        // loads, but now says so.
         let outcome = try decode("""
         [[item]]
         id = "x"
         label = "hi"
         popup = "hovr"
         """)
-        t.expectContains(try t.require(outcome.diagnostics.errors.first).message, "item[0].popup")
-        t.expectNil(outcome.config.item(withID: "x")?.popup)
+        t.expectEqual(outcome.diagnostics.errors.count, 0)
+        let warning = try t.require(outcome.diagnostics.warnings.first)
+        t.expectContains(warning.message, "item[0].popup")
+        t.expectContains(try t.require(warning.hint), "\"hover\"")
+        t.expectEqual(outcome.config.item(withID: "x")?.popup?.trigger, .click)
         let hover = try decode("[[item]]\nid = \"x\"\npopup = \"hover\"\n")
         t.expectEqual(hover.config.item(withID: "x")?.popup?.trigger, .hover)
     }
@@ -293,9 +402,14 @@ let coreDiagnosticsRegressionTests = Suite("Core regressions: tokens and diagnos
         padding = { left = 1e308, right = 1e308 }
         offset = { x = -1e308, y = 0 }
         """)
-        let errors = messages(outcome.diagnostics.errors)
-        t.expectEqual(errors.count, 4, "\(errors)")
-        t.expect(errors.allSatisfy { $0.contains("too large") }, "\(errors)")
+        // Warned and clamped, not refused: such configs loaded before.
+        t.expectEqual(messages(outcome.diagnostics.errors), [])
+        let warnings = messages(outcome.diagnostics.warnings)
+        t.expectEqual(warnings.count, 4, "\(warnings)")
+        t.expect(warnings.allSatisfy { $0.contains("too large") }, "\(warnings)")
+        t.expectEqual(outcome.config.bar.height, 10_000)
+        t.expectEqual(outcome.config.bar.padding.leading, 10_000)
+        t.expectEqual(outcome.config.bar.offset.x, -10_000)
 
         // Negative insets keep working; sketchybar configs rely on them.
         let negative = try decode("""
@@ -448,17 +562,21 @@ let coreLayoutRegressionTests = Suite("Core regressions: ids and geometry") { s 
         t.expectEqual(manual.templateID, "ws")
     }
 
-    s.test("max_chars counts the ellipsis and rejects negatives") { t in
-        t.expectEqual(ItemResolver.truncate("hello world", to: 5), "hell…")
+    s.test("max_chars keeps exactly that many characters and warns on negatives") { t in
+        // As sketchybar: a hard cut, no ellipsis.
+        t.expectEqual(ItemResolver.truncate("hello world", to: 5), "hello")
         t.expectEqual(ItemResolver.truncate("hello", to: 5), "hello")
         t.expectEqual(ItemResolver.truncate("hello", to: 1), "h")
         t.expectEqual(ItemResolver.truncate("hello", to: nil), "hello")
+        t.expectEqual(ItemResolver.truncate("hello", to: -3), "hello")
         for limit in 1 ... 6 {
-            t.expect(ItemResolver.truncate("日本語テキスト", to: limit).count <= limit, "limit \(limit)")
+            t.expectEqual(ItemResolver.truncate("日本語テキスト", to: limit).count, limit, "limit \(limit)")
         }
 
         let negative = try decode("[[item]]\nid = \"x\"\nlabel = { text = \"hi\", max_chars = -1 }\n")
-        t.expectContains(try t.require(negative.diagnostics.errors.first).message, "must not be negative")
+        t.expectEqual(messages(negative.diagnostics.errors), [])
+        t.expectContains(try t.require(negative.diagnostics.warnings.first).message, "must not be negative")
+        t.expectNil(negative.config.item(withID: "x")?.label.maxCharacters)
 
         let zero = try decode("""
         [defaults.label]
@@ -624,4 +742,5 @@ let coreRegressionSuites: [Suite] = [
     coreDiagnosticsRegressionTests,
     coreLayoutRegressionTests,
     corePerfRegressionTests,
+    coreLenientLoadingTests,
 ]

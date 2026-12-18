@@ -143,13 +143,16 @@ public struct ConfigReader {
             )
             return nil
         }
+        // Clamped with a warning rather than refused: finite but huge values
+        // loaded before (and then broke layout), and a config that loaded
+        // must still load.
         guard value <= Self.maxLength else {
-            sink.error(
+            sink.warn(
                 "'\(label(key))' is too large, got \(value)",
                 at: table[key]?.location ?? location,
-                hint: "lengths are in points and may be at most \(Int(Self.maxLength))"
+                hint: "using \(Int(Self.maxLength)), the largest length in points"
             )
-            return nil
+            return Self.maxLength
         }
         return value
     }
@@ -162,12 +165,12 @@ public struct ConfigReader {
     public func signedLength(_ key: String) -> Double? {
         guard let value = double(key) else { return nil }
         guard abs(value) <= Self.maxLength else {
-            sink.error(
+            sink.warn(
                 "'\(label(key))' is too large, got \(value)",
                 at: table[key]?.location ?? location,
-                hint: "lengths are in points and may be at most \(Int(Self.maxLength)) either way"
+                hint: "using \(value < 0 ? "-" : "")\(Int(Self.maxLength)), the largest length in points either way"
             )
-            return nil
+            return value < 0 ? -Self.maxLength : Self.maxLength
         }
         return value
     }

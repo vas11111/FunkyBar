@@ -155,8 +155,10 @@ public enum ItemResolver {
     /// `nil` or a non-positive limit means none; the decoder maps
     /// `max_chars = 0` to nil and rejects negatives.
     public static func truncate(_ text: String, to limit: Int?) -> String {
+        // As sketchybar: exactly `limit` characters, no ellipsis; 0 or nil is
+        // no limit. Sketchybar counts code points; this counts grapheme
+        // clusters, so a limit never splits an emoji or a combining mark.
         guard let limit, limit > 0, text.count > limit else { return text }
-        if limit == 1 { return String(text.prefix(1)) }
-        return String(text.prefix(limit - 1)) + "…"
+        return String(text.prefix(limit))
     }
 }
