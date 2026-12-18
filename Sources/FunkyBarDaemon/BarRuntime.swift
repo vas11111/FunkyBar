@@ -35,7 +35,7 @@ final class BarRuntime {
         controller.onEvent = { [weak self] event in self?.handle(event) }
         controller.onPopupAction = { [weak self] itemID, action in
             guard let self, let item = self.config.item(withID: itemID) else { return }
-            let providerID = item.repeatValue.map { String(item.id.dropLast($0.count + 1)) } ?? item.id
+            let providerID = item.templateID
             let generation = self.generation
             self.providers[providerID]?.handle(command: action)
             // The popup should reflect the result of what was just clicked, so
@@ -143,9 +143,7 @@ final class BarRuntime {
         for item in config.allItems {
             guard let binding = item.provider else { continue }
             // A repeated item shares one provider keyed by the template id.
-            let templateID = item.repeatValue.map {
-                String(item.id.dropLast($0.count + 1))
-            } ?? item.id
+            let templateID = item.templateID
             guard providers[templateID] == nil else { continue }
 
             let context = ProviderContext(
@@ -286,7 +284,7 @@ final class BarRuntime {
 
         switch action {
         case .shell(let command):
-            ProcessRunner(timeout: 10).run(command) { _ in }
+            ProcessRunner(timeout: 10).run(command, completion: Self.reportFailure(of: "on_click"))
 
         case .workspace(let template):
             let values = ConfigResolver.values(for: item, inputs: inputs)
@@ -295,7 +293,11 @@ final class BarRuntime {
             let binary: String
             if case .string(let custom)? = item.provider?.options["binary"]?.value { binary = custom }
             else { binary = "aerospace" }
-            ProcessRunner(timeout: 3).run(executable: binary, arguments: ["workspace", "--", workspace]) { _ in }
+            ProcessRunner(timeout: 3).run(
+                executable: binary,
+                arguments: ["workspace", "--", workspace],
+                completion: Self.reportFailure(of: "workspace switch")
+            )
 
         case .provider(let name, let command):
             providers[name]?.handle(command: command)
@@ -493,12 +495,37 @@ final class BarRuntime {
         return lines.joined(separator: "\n")
     }
 
+    /// A click's command runs detached from any item, so a failure has no
+    /// label to show it on. Without this a mistyped `on_click` or a missing
+    /// `aerospace` binary does nothing and says nothing.
+    private nonisolated static func reportFailure(
+        of what: String
+    ) -> @Sendable (Swift.Result<ProcessRunner.Result, ProcessRunner.Failure>) -> Void {
+        { outcome in
+            let message: String
+            switch outcome {
+            case .success(let result) where result.timedOut:
+                message = "\(what) timed out"
+            case .success(let result) where result.status != 0:
+                let detail = result.standardError.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200)
+                message = "\(what) exited \(result.status)" + (detail.isEmpty ? "" : ": \(detail)")
+            case .success:
+                return
+            case .failure(.busy):
+                message = "\(what) dropped: too many commands already running"
+            case .failure(.spawnFailed(let code)):
+                message = "\(what) failed to start: \(String(cString: strerror(code)))"
+            }
+            FileHandle.standardError.write(Data("funkybar: \(message)\n".utf8))
+        }
+    }
+
     var status: String {
         """
         displays:  \(controller.displayCount)
         items:     \(config.allItems.count)
         providers: \(providers.count) (\(providers.keys.sorted().joined(separator: ", ")))
-        timers:    \(wheel.registeredCount) on a \(wheel.currentTickInterval)s shared tick
+        timers:    \(wheel.registeredCount) fastest interval \(wheel.currentTickInterval)s
         suspended: \(wheel.isSuspended)
         """
     }

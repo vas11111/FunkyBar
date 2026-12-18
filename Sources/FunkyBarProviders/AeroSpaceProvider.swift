@@ -38,7 +38,9 @@ public final class AeroSpaceProvider: Provider {
     public let itemID: String
     public let policy: UpdatePolicy
 
-    private let runner = ProcessRunner(timeout: 3)
+    // Polls fail fast: the next tick or event asks again, and a poll queued
+    // behind a person's click would only delay the click.
+    private let runner = ProcessRunner(timeout: 3, admission: .failFast)
     private let binary: String
     private let emptyPolicy: String
     private var emit: (@MainActor (ProviderUpdate) -> Void)?

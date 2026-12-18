@@ -470,7 +470,7 @@ public final class BarController {
         )
 
         let templateID = config.item(withID: itemID).flatMap { item in
-            item.repeatValue.map { String(item.id.dropLast($0.count + 1)) }
+            item.repeatValue == nil ? nil : item.templateID
         }
         popup.apply(
             rows: popupRows[itemID] ?? templateID.flatMap { popupRows[$0] } ?? [],
