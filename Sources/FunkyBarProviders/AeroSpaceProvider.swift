@@ -11,17 +11,29 @@ import FunkyBarCore
 /// Here one command answers the whole question, and every workspace layer is
 /// updated inside a single transaction.
 ///
-/// Driven by `aerospace subscribe --all`, which holds a socket open and emits
-/// one JSON line per event:
+/// Driven by `aerospace subscribe`, which holds a socket open and emits one
+/// JSON line per event:
 ///
 ///     {"_event":"focused-workspace-changed","prevWorkspace":"6","workspace":"3"}
 ///
 /// So a workspace switch is a notification, not a poll, and the bar updates as
-/// fast as the line arrives. A slow interval remains only to catch the
-/// workspace *list* changing, which no event reports.
+/// fast as the line arrives. AeroSpace has no event for a workspace appearing
+/// or emptying, so window and focus events schedule a debounced re-query of
+/// the list, and a slow interval remains as the safety net.
 @MainActor
 public final class AeroSpaceProvider: Provider {
     public static let kind = "aerospace"
+
+    /// The events that can change what the bar shows. `subscribe --all` also
+    /// delivers `mode-changed` and `binding-triggered`, the latter on every
+    /// bound key press, and neither changes a workspace.
+    public nonisolated static let subscribedEvents = [
+        "focus-changed", "focused-monitor-changed", "focused-workspace-changed", "window-detected",
+    ]
+
+    /// Quiet period before an event-driven re-query. A burst of focus events
+    /// from one switch costs one subprocess.
+    public nonisolated static let requeryDelay = 0.3
 
     public let itemID: String
     public let policy: UpdatePolicy
@@ -32,6 +44,13 @@ public final class AeroSpaceProvider: Provider {
     private var emit: (@MainActor (ProviderUpdate) -> Void)?
     private var lastUpdate: ProviderUpdate?
     private var inFlight = false
+    /// Set when a query is requested while one runs, so a change that landed
+    /// mid-query is not lost.
+    private var queryAgain = false
+    private var pendingQuery: DispatchWorkItem?
+    /// `false` once AeroSpace has rejected `--json`/`workspace-is-focused`
+    /// (before 0.18) while the plain listing worked.
+    private var supportsJSON = true
     private var stream: StreamingProcess?
     /// Last focus reported by the event stream, applied without waiting for
     /// the workspace list to come back.
@@ -51,7 +70,8 @@ public final class AeroSpaceProvider: Provider {
     public func start(emit: @escaping @MainActor (ProviderUpdate) -> Void) {
         self.emit = emit
 
-        let stream = StreamingProcess(executable: binary, arguments: ["subscribe", "--all"]) { [weak self] line in
+        let stream = StreamingProcess(executable: binary,
+                                      arguments: ["subscribe"] + Self.subscribedEvents) { [weak self] line in
             self?.handle(event: line)
         }
         stream.start()
@@ -61,6 +81,8 @@ public final class AeroSpaceProvider: Provider {
     public func stop() {
         stream?.stop()
         stream = nil
+        pendingQuery?.cancel()
+        pendingQuery = nil
         emit = nil
     }
 
@@ -80,16 +102,34 @@ public final class AeroSpaceProvider: Provider {
                 focusRevision &+= 1
                 publish()
             }
-            // A workspace can appear or empty as focus moves, so reconcile the
-            // list too, but that is the slow path and never blocks the repaint.
-            if !workspaces.contains(workspace) { query() }
+            if !workspaces.contains(workspace) {
+                query()
+            } else if event == "focus-changed" {
+                // Focus moving inside known workspaces is also what closing or
+                // moving a window looks like, which can empty a workspace.
+                scheduleQuery()
+            }
 
-        case "workspace-created", "workspace-destroyed", "monitor-added", "monitor-removed":
-            query()
+        case "window-detected":
+            // A window landing on an empty workspace makes it appear.
+            scheduleQuery()
 
         default:
             break
         }
+    }
+
+    private func scheduleQuery() {
+        pendingQuery?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.emit != nil else { return }
+                self.pendingQuery = nil
+                self.query()
+            }
+        }
+        pendingQuery = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.requeryDelay, execute: work)
     }
 
     /// Emits from cached state, with no subprocess involved.
@@ -117,8 +157,14 @@ public final class AeroSpaceProvider: Provider {
     }
 
     private func query() {
-        guard !inFlight else { return }
+        guard !inFlight else {
+            queryAgain = true
+            return
+        }
+        pendingQuery?.cancel()
+        pendingQuery = nil
         inFlight = true
+        queryAgain = false
         let revisionAtStart = focusRevision
         let binary = binary
         let runner = runner
@@ -126,35 +172,85 @@ public final class AeroSpaceProvider: Provider {
         if emptyPolicy == "no" { arguments += ["--empty", "no"] }
 
         // Query once per provider, passing all inputs as arguments. Do not use
-        // a shell or a delimiter that could also be a real workspace name.
-        runner.run(executable: binary, arguments: arguments) { [weak self] result in
+        // a shell or a delimiter that could also be a real workspace name:
+        // JSON carries the names verbatim.
+        let finish: @Sendable ([String]?, String??) -> Void = { [weak self] all, focus in
+            Task { @MainActor [weak self] in self?.finish(all: all, focus: focus, revisionAtStart: revisionAtStart) }
+        }
+
+        let disableJSON: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor [weak self] in self?.supportsJSON = false }
+        }
+        let listArguments = arguments
+
+        guard supportsJSON else {
+            Self.legacyQuery(runner: runner, binary: binary, arguments: listArguments, finish: finish)
+            return
+        }
+        let jsonArguments = arguments + ["--json", "--format", "%{workspace} %{workspace-is-focused}"]
+        runner.run(executable: binary, arguments: jsonArguments) { result in
+            if case .success(let output) = result, output.succeeded,
+               let parsed = Self.parseJSON(output.standardOutput) {
+                finish(parsed.workspaces, .some(parsed.focused))
+                return
+            }
+            // Older AeroSpace: one listing plus a separate focus query. Only
+            // remember that once the plain listing works, so AeroSpace merely
+            // not running does not disable the single-call path for good.
+            Self.legacyQuery(runner: runner, binary: binary, arguments: listArguments) { all, focus in
+                if all != nil { disableJSON() }
+                finish(all, focus)
+            }
+        }
+    }
+
+    /// `focus` is `nil` when the focus query failed, `.some(nil)` when it
+    /// succeeded and nothing is focused.
+    private func finish(all: [String]?, focus: String??, revisionAtStart: UInt64) {
+        inFlight = false
+        guard emit != nil else { return }
+        if let all {
+            workspaces = all
+            // Polling still corrects focus when no stream is present, but
+            // never overwrites an event received during the query.
+            if let focus, focusRevision == revisionAtStart { focused = focus }
+            publish()
+        }
+        if queryAgain { query() }
+    }
+
+    public nonisolated static func parseJSON(_ text: String) -> (workspaces: [String], focused: String?)? {
+        guard let data = text.data(using: .utf8),
+              let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+        else { return nil }
+        var names: [String] = []
+        var focused: String?
+        for entry in array {
+            guard let name = entry["workspace"] as? String else { return nil }
+            names.append(name)
+            if entry["workspace-is-focused"] as? Bool == true { focused = name }
+        }
+        return (names, focused)
+    }
+
+    private nonisolated static func legacyQuery(
+        runner: ProcessRunner, binary: String, arguments: [String],
+        finish: @escaping @Sendable ([String]?, String??) -> Void
+    ) {
+        runner.run(executable: binary, arguments: arguments) { result in
             guard case .success(let output) = result, output.succeeded else {
-                Task { @MainActor [weak self] in self?.inFlight = false }
+                finish(nil, nil)
                 return
             }
             let all = output.standardOutput.split(separator: "\n")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
-            runner.run(executable: binary, arguments: ["list-workspaces", "--focused"]) { [weak self] result in
-                let focus: String?
-                let focusSucceeded: Bool
+            runner.run(executable: binary, arguments: ["list-workspaces", "--focused"]) { result in
                 if case .success(let output) = result, output.succeeded {
-                    focusSucceeded = true
-                    focus = output.standardOutput.split(separator: "\n")
-                        .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
+                    finish(all, .some(output.standardOutput.split(separator: "\n")
+                        .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }))
                 } else {
-                    focusSucceeded = false
-                    focus = nil
-                }
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.inFlight = false
-                    guard self.emit != nil else { return }
-                    self.workspaces = all
-                    // Polling still corrects focus when no stream is present,
-                    // but never overwrites an event received during the query.
-                    if focusSucceeded, self.focusRevision == revisionAtStart { self.focused = focus }
-                    self.publish()
+                    finish(all, nil)
                 }
             }
         }
@@ -186,13 +282,19 @@ public final class PushProvider: Provider {
     private var values: [String: String] = [:]
     private var perItem: [String: [String: String]] = [:]
     private var watcher: FileWatcher?
+    /// Contents last applied from the state file. Re-applying identical
+    /// contents would overwrite a value pushed over IPC since then.
+    private var lastSeedText: String?
 
     public init(_ context: ProviderContext) {
         itemID = context.itemID
-        // Event-driven, with a slow floor so a missed write self-corrects.
-        policy = .interval(seconds: context.interval ?? 10)
         channel = context.string("channel") ?? context.itemID
         seedFile = context.string("seed_file").map { ($0 as NSString).expandingTildeInPath }
+        // With a state file: watched, with a slow re-read so a missed write
+        // self-corrects. Without one there is nothing to re-read, and a timer
+        // would only hand back cached values while pinning the shared wheel
+        // to waking every 10s.
+        policy = seedFile == nil ? .event : .interval(seconds: context.interval ?? 10)
         seedSeparator = context.string("seed_separator")
         seedKeys = context.strings("seed_keys") ?? []
         seedField = context.string("seed_field") ?? "value"
@@ -240,13 +342,14 @@ public final class PushProvider: Provider {
 
     public func start(emit: @escaping @MainActor (ProviderUpdate) -> Void) {
         self.emit = emit
-        seed()
+        // No read here: the runtime calls refresh() right after start().
 
         guard let seedFile else { return }
         let watcher = FileWatcher(path: seedFile) { [weak self] in
-            guard let self else { return }
-            self.seed()
-            if let update = self.refresh() { self.emit?(update) }
+            // refresh() reads the file; reading it here as well was a second
+            // read of the same bytes on every change.
+            guard let self, let update = self.refresh() else { return }
+            self.emit?(update)
         }
         watcher.start()
         self.watcher = watcher
@@ -270,6 +373,8 @@ public final class PushProvider: Provider {
         else { return }
 
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text != lastSeedText else { return }
+        lastSeedText = text
 
         guard !seedKeys.isEmpty else {
             values["state"] = text
@@ -308,15 +413,19 @@ public final class PushProvider: Provider {
         } else {
             values.merge(newValues) { _, new in new }
         }
-        if let update = refresh() {
-            emit?(update)
-        }
+        // Emit the merged state without touching the file. Re-reading here
+        // put the file's value straight back over the one just pushed.
+        emit?(snapshot())
     }
 
     public func refresh() -> ProviderUpdate? {
         // Re-read on every tick: this is the safety net for a write whose
-        // event never arrived.
+        // event never arrived. Unchanged contents are not re-applied.
         seed()
-        return ProviderUpdate(itemID: itemID, values: values, expansion: nil, perItem: perItem)
+        return snapshot()
+    }
+
+    private func snapshot() -> ProviderUpdate {
+        ProviderUpdate(itemID: itemID, values: values, expansion: nil, perItem: perItem)
     }
 }

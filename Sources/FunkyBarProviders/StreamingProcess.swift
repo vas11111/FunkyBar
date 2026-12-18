@@ -297,6 +297,11 @@ public final class StreamingProcess: @unchecked Sendable {
 /// the inode on every write, so a watch bound to the file itself dies after
 /// the first change and any recovery races the gap where the file does not
 /// exist. A directory watch has no such gap.
+///
+/// The directory watch also wakes for unrelated entries in that directory, so
+/// a wake costs one `stat` per watched path and a comparison. Descriptors and
+/// dispatch sources are replaced only when what should be watched has moved:
+/// a new inode, a path appearing or vanishing, or a symlink retargeted.
 public final class FileWatcher: @unchecked Sendable {
     private let path: String
     private let onChange: @MainActor () -> Void
@@ -304,11 +309,12 @@ public final class FileWatcher: @unchecked Sendable {
 
     // Confined to queue, including start/stop. Generation checks also suppress
     // deliveries that were already queued on main when the watcher stopped.
-    private var sources: [DispatchSourceFileSystemObject] = []
+    private var sources: [Watch: DispatchSourceFileSystemObject] = [:]
     private var running = false
     private var generation = UUID()
     private var pending: DispatchWorkItem?
     private var stamp: Stamp?
+    private var arms = 0
 
     private struct Stamp: Equatable {
         let resolved: String
@@ -321,19 +327,33 @@ public final class FileWatcher: @unchecked Sendable {
         let changedNanos: Int
     }
 
+    /// One vnode to hold open, identified so a replaced inode at the same
+    /// path counts as different.
+    private struct Watch: Hashable {
+        let path: String
+        let device: Int32
+        let inode: UInt64
+        let isDirectory: Bool
+    }
+
     public init(path: String, onChange: @escaping @MainActor () -> Void) {
         self.path = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).path
         self.onChange = onChange
     }
+
+    /// How many times the watch set has been opened or replaced. Diagnostics
+    /// and tests: an event that changed nothing must not move it.
+    public var armCount: Int { queue.sync { arms } }
 
     public func start() {
         queue.sync {
             guard !running else { return }
             running = true
             generation = UUID()
-            stamp = currentStamp()
-            watchPaths()
-            if currentStamp() != stamp { scheduleChange() }
+            let resolved = resolvedPath()
+            stamp = currentStamp(resolved: resolved)
+            rearm(to: desiredWatches(resolved: resolved))
+            if currentStamp(resolved: resolvedPath()) != stamp { scheduleChange() }
         }
     }
 
@@ -343,18 +363,21 @@ public final class FileWatcher: @unchecked Sendable {
             generation = UUID()
             pending?.cancel()
             pending = nil
-            for source in sources { source.cancel() }
+            for source in sources.values { source.cancel() }
             sources.removeAll()
         }
     }
 
     deinit {
         pending?.cancel()
-        for source in sources { source.cancel() }
+        for source in sources.values { source.cancel() }
     }
 
-    private func currentStamp() -> Stamp {
-        let resolved = (path as NSString).resolvingSymlinksInPath
+    private func resolvedPath() -> String {
+        (path as NSString).resolvingSymlinksInPath
+    }
+
+    private func currentStamp(resolved: String) -> Stamp {
         var info = stat()
         let exists = stat(path, &info) == 0
         return Stamp(resolved: resolved, exists: exists, inode: UInt64(info.st_ino),
@@ -364,48 +387,67 @@ public final class FileWatcher: @unchecked Sendable {
                      changedNanos: info.st_ctimespec.tv_nsec)
     }
 
-    private func watchPaths() {
-        for source in sources { source.cancel() }
-        sources.removeAll()
-        guard running else { return }
-
-        // Watch both the symlink's directory and its target's directory. If a
-        // directory does not exist yet, watch its nearest existing ancestor so
-        // creating the missing directories restores the watch automatically.
-        var directories = Set<String>()
-        for file in [path, (path as NSString).resolvingSymlinksInPath] {
+    /// The vnodes that should be held open right now.
+    ///
+    /// Both the symlink's directory and its target's directory. If a directory
+    /// does not exist yet, its nearest existing ancestor, so creating the
+    /// missing directories restores the watch automatically.
+    ///
+    /// Directory events cover replacement, but do not report writes to an
+    /// existing file's contents, so the live file is watched as well for
+    /// writers such as `echo value > state` and editors that save in place.
+    private func desiredWatches(resolved: String) -> Set<Watch> {
+        var watches = Set<Watch>()
+        let files = path == resolved ? [path] : [path, resolved]
+        for file in files {
             var directory = (file as NSString).deletingLastPathComponent
-            var isDirectory: ObjCBool = false
-            while !FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory)
-                    || !isDirectory.boolValue {
+            while true {
+                var info = stat()
+                if stat(directory, &info) == 0, info.st_mode & S_IFMT == S_IFDIR {
+                    watches.insert(Watch(path: directory, device: info.st_dev,
+                                         inode: UInt64(info.st_ino), isDirectory: true))
+                    break
+                }
                 let parent = (directory as NSString).deletingLastPathComponent
                 guard parent != directory, !parent.isEmpty else { break }
                 directory = parent
             }
-            directories.insert(directory)
-        }
-
-        // Directory events cover replacement, but do not report writes to an
-        // existing file's contents. Watch the live file as well for writers
-        // such as `echo value > state` and editors that save in place.
-        var paths = directories
-        for file in [path, (path as NSString).resolvingSymlinksInPath] {
             var info = stat()
-            if stat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG { paths.insert(file) }
+            if stat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG {
+                watches.insert(Watch(path: file, device: info.st_dev,
+                                     inode: UInt64(info.st_ino), isDirectory: false))
+            }
         }
-        for watchedPath in paths {
-            let descriptor = open(watchedPath, O_EVTONLY)
+        return watches
+    }
+
+    /// Replaces only the watches that differ. Returns whether anything did.
+    @discardableResult
+    private func rearm(to desired: Set<Watch>) -> Bool {
+        guard running else { return false }
+        let current = Set(sources.keys)
+        guard desired != current else { return false }
+        arms += 1
+        for stale in current.subtracting(desired) {
+            sources.removeValue(forKey: stale)?.cancel()
+        }
+        for watch in desired.subtracting(current) {
+            let descriptor = open(watch.path, O_EVTONLY)
             guard descriptor >= 0 else { continue }
+            // Content-only events on a directory are its entries' business;
+            // the file itself is watched for those.
+            let mask: DispatchSource.FileSystemEvent = watch.isDirectory
+                ? [.write, .link, .rename, .delete, .revoke]
+                : [.write, .extend, .link, .rename, .delete, .revoke, .attrib]
             let source = DispatchSource.makeFileSystemObjectSource(
-                fileDescriptor: descriptor,
-                eventMask: [.write, .extend, .link, .rename, .delete, .revoke, .attrib],
-                queue: queue
+                fileDescriptor: descriptor, eventMask: mask, queue: queue
             )
             source.setEventHandler { [weak self] in self?.scheduleChange() }
             source.setCancelHandler { close(descriptor) }
             source.activate()
-            sources.append(source)
+            sources[watch] = source
         }
+        return true
     }
 
     private func scheduleChange() {
@@ -414,11 +456,16 @@ public final class FileWatcher: @unchecked Sendable {
         let generation = generation
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.running, self.generation == generation else { return }
-            let newStamp = self.currentStamp()
+            let resolved = self.resolvedPath()
+            let newStamp = self.currentStamp(resolved: resolved)
             let changed = newStamp != self.stamp
             self.stamp = newStamp
-            self.watchPaths()
-            if self.currentStamp() != newStamp { self.scheduleChange() }
+            // Something may move between the stat and the re-arm; look once
+            // more, but only when the re-arm opened anything.
+            if self.rearm(to: self.desiredWatches(resolved: resolved)),
+               self.currentStamp(resolved: self.resolvedPath()) != newStamp {
+                self.scheduleChange()
+            }
             guard changed else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
