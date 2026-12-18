@@ -209,4 +209,78 @@ let schedulingSuites: [Suite] = [
             t.expectEqual(result, [1, 1020, 2, 540])
         }
     },
+
+    Suite("Ports provider off the main thread") { s in
+        s.test("a running provider scans in the background and delivers through emit") { t in
+            listen { port in
+                var options = TOMLTable()
+                options.insert(TOMLNode(.array([TOMLNode(.integer(Int(port)), at: .unknown)]), at: .unknown),
+                               for: "ports")
+                let context = ProviderContext(itemID: "ports", options: options, interval: nil)
+                let result = MainActor.assumeIsolated {
+                    let recorder = Recorder()
+                    let provider = PortsProvider(context)
+                    provider.start { recorder.updates.append($0) }
+                    defer { provider.stop() }
+                    let first = provider.refresh()
+                    var mainCost = 0.0
+                    var asyncReturns: [Bool] = []
+                    let rounds = 20
+                    for _ in 0 ..< rounds {
+                        let before = recorder.updates.count
+                        let started = DispatchTime.now().uptimeNanoseconds
+                        asyncReturns.append(provider.refresh() == nil)
+                        mainCost += Double(DispatchTime.now().uptimeNanoseconds - started) / 1e6
+                        _ = spin(until: { recorder.updates.count > before })
+                    }
+                    return (first?.values["ports"], recorder.updates.count, asyncReturns,
+                            recorder.updates.last?.values["ports"], mainCost / Double(rounds))
+                }
+                t.expectEqual(result.0, String(port), "first refresh must scan inline")
+                t.expectEqual(result.1, 20)
+                t.expect(result.2.allSatisfy { $0 }, "later refreshes must not scan on main")
+                t.expectEqual(result.3, String(port))
+                print("       ports refresh on main: \(String(format: "%.3f", result.4))ms/tick")
+            }
+        }
+
+        s.test("a scan finishing after stop is dropped") { t in
+            let count = MainActor.assumeIsolated {
+                var options = TOMLTable()
+                options.insert(TOMLNode(.array([TOMLNode(.integer(1), at: .unknown)]), at: .unknown), for: "ports")
+                let recorder = Recorder()
+                let provider = PortsProvider(.init(itemID: "ports", options: options, interval: nil))
+                provider.start { recorder.updates.append($0) }
+                _ = provider.refresh()
+                _ = provider.refresh()
+                provider.stop()
+                spin(for: 0.2)
+                return recorder.updates.count
+            }
+            t.expectEqual(count, 0)
+        }
+
+        s.test("a reused scanner matches a fresh one") { t in
+            let ports: Set<UInt16> = [3000, 5173, 8080, 9000]
+            let processes: Set<String> = [ProcessInfo.processInfo.processName]
+            let scanner = PortsProvider.Scanner()
+            _ = scanner.scan(ports: ports, processes: processes)
+            let iterations = 20
+            var reused = 0.0, fresh = 0.0
+            for _ in 0 ..< iterations {
+                var started = Date()
+                _ = scanner.scan(ports: ports, processes: processes)
+                reused += Date().timeIntervalSince(started)
+                started = Date()
+                _ = PortsProvider.scan(ports: ports, processes: processes)
+                fresh += Date().timeIntervalSince(started)
+            }
+            let a = scanner.scan(ports: ports, processes: processes)
+            let b = PortsProvider.scan(ports: ports, processes: processes)
+            t.expectEqual(a.runningProcesses, b.runningProcesses)
+            t.expect(a.runningProcesses.contains(ProcessInfo.processInfo.processName))
+            print("       ports scan reused: \(String(format: "%.2f", reused / Double(iterations) * 1000))ms,"
+                  + " fresh: \(String(format: "%.2f", fresh / Double(iterations) * 1000))ms")
+        }
+    },
 ]

@@ -12,6 +12,11 @@ import FunkyBarCore
 /// `lsof` is slow because it stats every descriptor of every process and then
 /// filters. Asking the kernel only for socket descriptors and filtering on
 /// `TSI_S_LISTEN` does the same job without a fork, an exec, or a parse.
+///
+/// Once running, the scan happens on a utility queue and the result comes
+/// back through `emit`: a few milliseconds of syscalls every tick is not the
+/// main thread's business. Before `start`, or before the first result exists,
+/// `refresh()` scans inline so the first paint is already correct.
 @MainActor
 public final class PortsProvider: Provider {
     public static let kind = "ports"
@@ -23,6 +28,13 @@ public final class PortsProvider: Provider {
     private let watchedProcesses: [String]
     private var lastScan: Scan?
     private var targets: [pid_t: ProcessIdentity] = [:]
+    private var emit: (@MainActor (ProviderUpdate) -> Void)?
+    /// Buffers reused across scans. Only ever touched on `scanQueue`.
+    private let scanner = Scanner()
+    private let scanQueue = DispatchQueue(label: "funkybar.ports", qos: .utility)
+    private var scanInFlight = false
+    /// Bumped by `stop()`, so a scan finishing afterwards is dropped.
+    private var scanGeneration: UInt64 = 0
 
     private struct ProcessIdentity: Equatable, Sendable {
         let seconds: UInt64
@@ -49,15 +61,61 @@ public final class PortsProvider: Provider {
         watchedProcesses = context.strings("watch") ?? []
     }
 
-    public func start(emit: @escaping @MainActor (ProviderUpdate) -> Void) {}
+    public func start(emit: @escaping @MainActor (ProviderUpdate) -> Void) {
+        self.emit = emit
+    }
 
-    public func refresh() -> ProviderUpdate? {
-        let scan = Self.scan(ports: watchedPorts, processes: Set(watchedProcesses))
-        lastScan = scan
-        targets.removeAll(keepingCapacity: true)
+    public func stop() {
+        emit = nil
+        scanGeneration &+= 1
+    }
+
+    private struct Result: Sendable {
+        let scan: Scan
+        let targets: [pid_t: ProcessIdentity]
+    }
+
+    private nonisolated static func run(_ scanner: Scanner, ports: Set<UInt16>, processes: Set<String>) -> Result {
+        let scan = scanner.scan(ports: ports, processes: processes)
+        var targets: [pid_t: ProcessIdentity] = [:]
         for pid in Set(scan.listening.map(\.pid)).union(scan.processIDs.values.flatMap { $0 }) {
             targets[pid] = ProcessIdentity.read(pid)
         }
+        return Result(scan: scan, targets: targets)
+    }
+
+    public func refresh() -> ProviderUpdate? {
+        let ports = watchedPorts
+        let processes = Set(watchedProcesses)
+        let scanner = scanner
+
+        guard emit != nil, lastScan != nil else {
+            return apply(scanQueue.sync { Self.run(scanner, ports: ports, processes: processes) })
+        }
+
+        // One scan at a time: a tick landing mid-scan is served by the scan
+        // already running.
+        guard !scanInFlight else { return nil }
+        scanInFlight = true
+        let generation = scanGeneration
+        scanQueue.async { [weak self] in
+            let result = Self.run(scanner, ports: ports, processes: processes)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.scanInFlight = false
+                    guard self.scanGeneration == generation, let emit = self.emit else { return }
+                    emit(self.apply(result))
+                }
+            }
+        }
+        return nil
+    }
+
+    private func apply(_ result: Result) -> ProviderUpdate {
+        let scan = result.scan
+        lastScan = scan
+        targets = result.targets
 
         var parts: [String] = []
         for name in watchedProcesses where scan.runningProcesses.contains(name) {
@@ -172,88 +230,131 @@ public final class PortsProvider: Provider {
     /// Exposed so `funkybar doctor` and the popup builder can reuse one scan
     /// rather than each running its own.
     public nonisolated static func scan(ports: Set<UInt16>, processes: Set<String>) -> Scan {
-        var listening = Set<Listener>()
-        var running = Set<String>()
-        var processIDs: [String: Set<pid_t>] = [:]
-        guard !ports.isEmpty || !processes.isEmpty else {
-            return Scan(listening: [], runningProcesses: [])
-        }
-
-        // Ask for the buffer size first; the process list changes between
-        // calls, so over-allocate rather than assume.
-        let byteCount = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
-        guard byteCount > 0 else { return Scan(listening: [], runningProcesses: []) }
-
-        let capacity = Int(byteCount) / MemoryLayout<pid_t>.size + 32
-        var pids = [pid_t](repeating: 0, count: capacity)
-        let written = proc_listpids(
-            UInt32(PROC_ALL_PIDS), 0, &pids,
-            Int32(capacity * MemoryLayout<pid_t>.size)
-        )
-        guard written > 0 else { return Scan(listening: [], runningProcesses: []) }
-        let count = Int(written) / MemoryLayout<pid_t>.size
-
-        for index in 0 ..< count {
-            let pid = pids[index]
-            guard pid > 0 else { continue }
-
-            let name = processName(pid)
-            if !name.isEmpty, processes.contains(name) {
-                running.insert(name)
-                processIDs[name, default: []].insert(pid)
-            }
-
-            // Skip the descriptor walk entirely when no ports are watched.
-            guard !ports.isEmpty else { continue }
-
-            for port in listeningPorts(pid, wanted: ports) {
-                listening.insert(Listener(port: port, pid: pid, process: name))
-            }
-        }
-
-        return Scan(listening: listening, runningProcesses: running, processIDs: processIDs)
+        Scanner().scan(ports: ports, processes: processes)
     }
 
-    private nonisolated static func processName(_ pid: pid_t) -> String {
-        var buffer = [CChar](repeating: 0, count: Int(MAXCOMLEN) * 2 + 1)
-        let length = proc_name(pid, &buffer, UInt32(buffer.count))
-        guard length > 0 else { return "" }
-        return String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
-    }
+    /// Scan state whose buffers survive between scans, so a steady-state scan
+    /// allocates nothing for the pid list or descriptor tables.
+    ///
+    /// Not thread-safe: confine an instance to one queue.
+    public final class Scanner: @unchecked Sendable {
+        public init() {}
 
-    private nonisolated static func listeningPorts(_ pid: pid_t, wanted: Set<UInt16>) -> [UInt16] {
-        let byteCount = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-        guard byteCount > 0 else { return [] }
+        private var pids: [pid_t] = []
+        private var descriptors: [proc_fdinfo] = []
+        private var nameBuffer = [CChar](repeating: 0, count: Int(MAXCOMLEN) * 2 + 1)
 
-        let capacity = Int(byteCount) / MemoryLayout<proc_fdinfo>.size
-        guard capacity > 0 else { return [] }
+        /// Slack added to every size query. The kernel answers with the size
+        /// at the moment of asking; a process or descriptor created before the
+        /// second call would otherwise be cut off the end of the list.
+        private static let slack = 32
 
-        var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: capacity)
-        let written = proc_pidinfo(
-            pid, PROC_PIDLISTFDS, 0, &descriptors,
-            Int32(capacity * MemoryLayout<proc_fdinfo>.size)
-        )
-        guard written > 0 else { return [] }
+        public func scan(ports: Set<UInt16>, processes: Set<String>) -> Scan {
+            var listening = Set<Listener>()
+            var running = Set<String>()
+            var processIDs: [String: Set<pid_t>] = [:]
+            guard !ports.isEmpty || !processes.isEmpty else {
+                return Scan(listening: [], runningProcesses: [])
+            }
 
-        var found: [UInt16] = []
-        for index in 0 ..< Int(written) / MemoryLayout<proc_fdinfo>.size {
-            let descriptor = descriptors[index]
-            guard descriptor.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) else { continue }
+            let count = listPIDs()
+            for index in 0 ..< count {
+                let pid = pids[index]
+                guard pid > 0 else { continue }
 
-            var info = socket_fdinfo()
-            let size = proc_pidfdinfo(
-                pid, descriptor.proc_fd, PROC_PIDFDSOCKETINFO,
-                &info, Int32(MemoryLayout<socket_fdinfo>.size)
-            )
-            guard size == Int32(MemoryLayout<socket_fdinfo>.size) else { continue }
-            guard info.psi.soi_kind == SOCKINFO_TCP else { continue }
-            guard info.psi.soi_proto.pri_tcp.tcpsi_state == Int32(TSI_S_LISTEN) else { continue }
+                // The name is needed to match a watched process or to label a
+                // listener; skip the syscall when neither applies.
+                var name: String?
+                if !processes.isEmpty {
+                    let resolved = processName(pid)
+                    name = resolved
+                    if !resolved.isEmpty, processes.contains(resolved) {
+                        running.insert(resolved)
+                        processIDs[resolved, default: []].insert(pid)
+                    }
+                }
 
-            // Local port is stored in network byte order.
-            let raw = info.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport
-            let port = UInt16(bigEndian: UInt16(truncatingIfNeeded: raw))
-            if wanted.contains(port) { found.append(port) }
+                // Skip the descriptor walk entirely when no ports are watched.
+                guard !ports.isEmpty else { continue }
+
+                for port in listeningPorts(pid, wanted: ports) {
+                    if name == nil { name = processName(pid) }
+                    listening.insert(Listener(port: port, pid: pid, process: name ?? ""))
+                }
+            }
+
+            return Scan(listening: listening, runningProcesses: running, processIDs: processIDs)
         }
-        return found
+
+        /// Fills `pids`, growing it once if the list filled the buffer.
+        private func listPIDs() -> Int {
+            let size = MemoryLayout<pid_t>.size
+            let byteCount = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+            guard byteCount > 0 else { return 0 }
+            let wanted = Int(byteCount) / size + Self.slack
+            if pids.count < wanted { pids = [pid_t](repeating: 0, count: wanted) }
+
+            for attempt in 0 ..< 2 {
+                let capacity = pids.count
+                let written = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pids, Int32(capacity * size))
+                guard written > 0 else { return 0 }
+                let count = Int(written) / size
+                // A full buffer may mean a truncated list.
+                guard count >= capacity, attempt == 0 else { return count }
+                pids = [pid_t](repeating: 0, count: capacity * 2)
+            }
+            return 0
+        }
+
+        private func processName(_ pid: pid_t) -> String {
+            let length = proc_name(pid, &nameBuffer, UInt32(nameBuffer.count))
+            guard length > 0 else { return "" }
+            return String(decoding: nameBuffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        }
+
+        /// Fills `descriptors`, growing it once if the table filled the buffer.
+        private func listDescriptors(_ pid: pid_t) -> Int {
+            let size = MemoryLayout<proc_fdinfo>.size
+            let byteCount = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            guard byteCount > 0 else { return 0 }
+            let wanted = Int(byteCount) / size + Self.slack
+            if descriptors.count < wanted {
+                descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: wanted)
+            }
+
+            for attempt in 0 ..< 2 {
+                let capacity = descriptors.count
+                let written = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &descriptors, Int32(capacity * size))
+                guard written > 0 else { return 0 }
+                let count = Int(written) / size
+                guard count >= capacity, attempt == 0 else { return count }
+                descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: capacity * 2)
+            }
+            return 0
+        }
+
+        private func listeningPorts(_ pid: pid_t, wanted: Set<UInt16>) -> [UInt16] {
+            let count = listDescriptors(pid)
+            var found: [UInt16] = []
+            for index in 0 ..< count {
+                let descriptor = descriptors[index]
+                guard descriptor.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) else { continue }
+
+                var info = socket_fdinfo()
+                let size = proc_pidfdinfo(
+                    pid, descriptor.proc_fd, PROC_PIDFDSOCKETINFO,
+                    &info, Int32(MemoryLayout<socket_fdinfo>.size)
+                )
+                guard size == Int32(MemoryLayout<socket_fdinfo>.size) else { continue }
+                guard info.psi.soi_kind == SOCKINFO_TCP else { continue }
+                guard info.psi.soi_proto.pri_tcp.tcpsi_state == Int32(TSI_S_LISTEN) else { continue }
+
+                // Local port is stored in network byte order.
+                let raw = info.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport
+                let port = UInt16(bigEndian: UInt16(truncatingIfNeeded: raw))
+                if wanted.contains(port) { found.append(port) }
+            }
+            return found
+        }
     }
 }
