@@ -4,13 +4,19 @@ import Foundation
 ///
 /// Supported: tables, arrays of tables, dotted keys, inline tables, arrays,
 /// basic and literal strings (single and multi-line), integers (decimal, hex,
-/// octal, binary, with underscore separators), floats, and booleans.
+/// octal, binary, with underscore separators), floats, and booleans. Number,
+/// escape and string grammar follow TOML 1.0 strictly: what TOML rejects is
+/// rejected here, rather than coerced into some nearby value.
+///
+/// The source is scanned as Unicode scalars, not `Character`s. A grapheme
+/// walk fuses a closing quote with a following combining mark into one
+/// cluster, so `"\u{301}x"` written with a literal mark never saw its quote.
 ///
 /// Deliberately unsupported: date and time values. They are rejected with an
 /// explicit diagnostic rather than coerced, since nothing in the schema uses
 /// them and a silently misparsed date is worse than a clear failure.
 public struct TOMLParser {
-    private let chars: [Character]
+    private let chars: [Unicode.Scalar]
     private var index: Int = 0
     private var line: Int = 1
     private var column: Int = 1
@@ -25,7 +31,7 @@ public struct TOMLParser {
 
     private init(_ source: String) {
         // Normalise line endings so column arithmetic stays honest on CRLF files.
-        self.chars = Array(source.replacingOccurrences(of: "\r\n", with: "\n"))
+        self.chars = Array(source.replacingOccurrences(of: "\r\n", with: "\n").unicodeScalars)
     }
 
     /// Parses `source` into a table, or throws the first structural error found.
@@ -37,15 +43,32 @@ public struct TOMLParser {
     // MARK: - Builders
 
     private final class TableBuilder {
+        /// How a table came to exist, which decides what may extend it later.
+        ///
+        /// Inline tables are not here: they are stored as finished value nodes,
+        /// so every attempt to extend one already lands on the `.node` case.
+        enum Origin {
+            /// An intermediate segment of a `[header]` path. A later header may
+            /// still define it once.
+            case implicit
+            /// Defined by its own `[header]`.
+            case header
+            /// Created by a dotted key, `a.b = 1`. TOML forbids redefining it
+            /// with a header; `[a.b.c]` sub-tables are still allowed.
+            case dotted
+            /// An element of an array of tables.
+            case arrayElement
+        }
+
         var keys: [String] = []
         var values: [String: Entry] = [:]
         var location: SourceLocation
-        /// Declared with an explicit `[header]`.
-        var isExplicit = false
-        /// Came from `{ ... }`; TOML forbids extending an inline table later.
-        var isInline = false
+        var origin: Origin
 
-        init(location: SourceLocation) { self.location = location }
+        init(location: SourceLocation, origin: Origin) {
+            self.location = location
+            self.origin = origin
+        }
 
         func entry(_ key: String) -> Entry? { values[key] }
 
@@ -64,11 +87,11 @@ public struct TOMLParser {
     // MARK: - Main loop
 
     private mutating func run() throws -> TOMLTable {
-        let root = TableBuilder(location: SourceLocation(line: 1, column: 1))
+        let root = TableBuilder(location: SourceLocation(line: 1, column: 1), origin: .header)
         var current = root
 
         while true {
-            skipTrivia()
+            try skipTrivia()
             guard let c = peek() else { break }
 
             if c == "[" {
@@ -111,14 +134,12 @@ public struct TOMLParser {
         if isArray {
             switch parent.entry(key) {
             case .none:
-                let table = TableBuilder(location: start)
-                table.isExplicit = true
+                let table = TableBuilder(location: start, origin: .arrayElement)
                 parent.set(key, .tableArray([table]))
                 return table
 
             case .tableArray(var elements):
-                let table = TableBuilder(location: start)
-                table.isExplicit = true
+                let table = TableBuilder(location: start, origin: .arrayElement)
                 elements.append(table)
                 parent.set(key, .tableArray(elements))
                 return table
@@ -134,28 +155,30 @@ public struct TOMLParser {
 
         switch parent.entry(key) {
         case .none:
-            let table = TableBuilder(location: start)
-            table.isExplicit = true
+            let table = TableBuilder(location: start, origin: .header)
             parent.set(key, .table(table))
             return table
 
         case .table(let existing):
-            if existing.isExplicit {
+            switch existing.origin {
+            case .implicit:
+                existing.origin = .header
+                existing.location = start
+                return existing
+            case .dotted:
+                // `[t]` / `b.c = 1` / `[t.b]` used to merge silently.
+                throw diagnostic(
+                    "table '\(key)' was already defined with dotted keys and cannot be redefined with a header",
+                    at: keyLocation,
+                    hint: "first defined at line \(existing.location.line); add sub-tables as [\(key).name] instead"
+                )
+            case .header, .arrayElement:
                 throw diagnostic(
                     "table '\(key)' is defined more than once",
                     at: keyLocation,
                     hint: "first defined at line \(existing.location.line)"
                 )
             }
-            if existing.isInline {
-                throw diagnostic(
-                    "'\(key)' was defined as an inline table and cannot be extended",
-                    at: keyLocation
-                )
-            }
-            existing.isExplicit = true
-            existing.location = start
-            return existing
 
         case .tableArray:
             throw diagnostic(
@@ -178,17 +201,13 @@ public struct TOMLParser {
         for (key, keyLocation) in path.dropLast() {
             switch node.entry(key) {
             case .none:
-                let table = TableBuilder(location: keyLocation)
+                let table = TableBuilder(location: keyLocation, origin: .implicit)
                 node.set(key, .table(table))
                 node = table
 
+            // Any table may hold a header-defined sub-table, including one
+            // created by dotted keys.
             case .table(let existing):
-                if existing.isInline {
-                    throw diagnostic(
-                        "'\(key)' was defined as an inline table and cannot be extended",
-                        at: keyLocation
-                    )
-                }
                 node = existing
 
             // A header under an array of tables targets its most recent element.
@@ -237,24 +256,34 @@ public struct TOMLParser {
         for (key, keyLocation) in path.dropLast() {
             switch target.entry(key) {
             case .none:
-                let created = TableBuilder(location: keyLocation)
+                let created = TableBuilder(location: keyLocation, origin: .dotted)
                 target.set(key, .table(created))
                 target = created
 
             case .table(let existing):
-                if existing.isInline {
+                switch existing.origin {
+                case .dotted:
+                    break
+                case .implicit:
+                    // Only ever reached as a sub-path of a header, so this is
+                    // the first definition. Mark it, so a later [header] for
+                    // the same table is rejected as a redefinition.
+                    existing.origin = .dotted
+                case .header, .arrayElement:
                     throw diagnostic(
-                        "'\(key)' was defined as an inline table and cannot be extended",
-                        at: keyLocation
+                        "table '\(key)' was defined by a [header], so a dotted key cannot add to it",
+                        at: keyLocation,
+                        hint: "put the key under [\(key)] instead (first defined at line \(existing.location.line))"
                     )
                 }
                 target = existing
 
-            case .tableArray(let elements):
-                guard let last = elements.last else {
-                    throw diagnostic("'\(key)' is an empty array of tables", at: keyLocation)
-                }
-                target = last
+            case .tableArray:
+                throw diagnostic(
+                    "'\(key)' is an array of tables, so a dotted key cannot add to it",
+                    at: keyLocation,
+                    hint: "put the key under the [[\(key)]] element it belongs to"
+                )
 
             case .node(let existing):
                 if case .table = existing.value {
@@ -303,12 +332,12 @@ public struct TOMLParser {
                 }
                 key = try parseQuotedString().0
             } else if isBareKeyCharacter(c) {
-                var scalar = ""
+                var scalars = String.UnicodeScalarView()
                 while let ch = peek(), isBareKeyCharacter(ch) {
-                    scalar.append(ch)
+                    scalars.append(ch)
                     advance()
                 }
-                key = scalar
+                key = String(scalars)
             } else {
                 throw diagnostic(
                     "unexpected character '\(c)' where a key was expected",
@@ -371,7 +400,7 @@ public struct TOMLParser {
         var elements: [TOMLNode] = []
 
         while true {
-            skipTrivia() // arrays may span lines and contain comments
+            try skipTrivia() // arrays may span lines and contain comments
             guard let c = peek() else {
                 throw diagnostic("unterminated array", at: start, hint: "expected a closing ']'")
             }
@@ -383,7 +412,7 @@ public struct TOMLParser {
 
             elements.append(try parseValue())
 
-            skipTrivia()
+            try skipTrivia()
             if peek() == "," {
                 advance()
                 continue
@@ -466,12 +495,13 @@ public struct TOMLParser {
     /// Reads an unquoted token and classifies it as bool, integer or float.
     private mutating func parseBareValue() throws -> TOMLNode {
         let start = location()
-        var token = ""
+        var scalars = String.UnicodeScalarView()
 
         while let c = peek(), isBareValueCharacter(c) {
-            token.append(c)
+            scalars.append(c)
             advance()
         }
+        let token = String(scalars)
 
         guard !token.isEmpty else {
             let found = peek().map { "'\($0)'" } ?? "end of file"
@@ -489,18 +519,20 @@ public struct TOMLParser {
             )
         }
 
-        if let value = parseInteger(token) {
+        switch Self.parseNumber(token) {
+        case .integer(let value):
             return TOMLNode(.integer(value), at: start)
-        }
-        if let value = parseDouble(token) {
+        case .double(let value):
             return TOMLNode(.double(value), at: start)
+        case .invalid(let reason, let hint):
+            throw diagnostic("'\(token)' is not a valid value: \(reason)", at: start, hint: hint)
+        case .notANumber:
+            throw diagnostic(
+                "'\(token)' is not a valid value",
+                at: start,
+                hint: "expected a number, true, false, or a quoted string"
+            )
         }
-
-        throw diagnostic(
-            "'\(token)' is not a valid value",
-            at: start,
-            hint: "expected a number, true, false, or a quoted string"
-        )
     }
 
     // MARK: - Strings
@@ -523,7 +555,7 @@ public struct TOMLParser {
         }
 
         advance() // opening quote
-        var out = ""
+        var out = String.UnicodeScalarView()
 
         while true {
             guard let c = peek() else {
@@ -538,24 +570,25 @@ public struct TOMLParser {
             }
             if c == quote {
                 advance()
-                return (out, isLiteral)
+                return (String(out), isLiteral)
             }
             if c == "\\" && !isLiteral {
                 advance()
                 out.append(try parseEscape())
                 continue
             }
+            try rejectControlCharacter(c, allowNewline: false)
             out.append(c)
             advance()
         }
     }
 
     private mutating func parseMultilineString(
-        quote: Character,
+        quote: Unicode.Scalar,
         isLiteral: Bool,
         start: SourceLocation
     ) throws -> String {
-        var out = ""
+        var out = String.UnicodeScalarView()
 
         while true {
             guard let c = peek() else {
@@ -563,15 +596,24 @@ public struct TOMLParser {
             }
 
             if c == quote && peek(1) == quote && peek(2) == quote {
-                advance(); advance(); advance()
-                return out
+                // Up to two quotes may sit directly before the closing
+                // delimiter and belong to the content: `"""x""""` is `x"`.
+                // Anything past five is left for expectLineEnd to reject.
+                var run = 3
+                while run < 5, peek(run) == quote { run += 1 }
+                for _ in 0 ..< run - 3 { out.append(quote) }
+                for _ in 0 ..< run { advance() }
+                return String(out)
             }
 
             if c == "\\" && !isLiteral {
-                // A backslash at end of line swallows the newline and following
-                // indentation, which is how TOML folds long lines.
-                if peek(1) == "\n" {
-                    advance()
+                // A line-ending backslash swallows the newline and all
+                // following whitespace, which is how TOML folds long lines.
+                // Whitespace may sit between the backslash and the newline.
+                var ahead = 1
+                while peek(ahead) == " " || peek(ahead) == "\t" { ahead += 1 }
+                if peek(ahead) == "\n" {
+                    for _ in 0 ..< ahead { advance() }
                     while let ch = peek(), ch == "\n" || ch == " " || ch == "\t" { advance() }
                     continue
                 }
@@ -580,12 +622,28 @@ public struct TOMLParser {
                 continue
             }
 
+            try rejectControlCharacter(c, allowNewline: true)
             out.append(c)
             advance()
         }
     }
 
-    private mutating func parseEscape() throws -> Character {
+    /// TOML forbids raw control characters in strings, tab excepted. They are
+    /// invisible in an editor, so a pasted one is never what the user meant.
+    private func rejectControlCharacter(_ c: Unicode.Scalar, allowNewline: Bool) throws {
+        guard Self.isForbiddenControl(c), !(allowNewline && c == "\n") else { return }
+        throw diagnostic(
+            "control character U+\(String(format: "%04X", c.value)) is not allowed in a string",
+            at: location(),
+            hint: "write it as an escape, for example \\u\(String(format: "%04X", c.value))"
+        )
+    }
+
+    private static func isForbiddenControl(_ c: Unicode.Scalar) -> Bool {
+        (c.value < 0x20 && c != "\t") || c.value == 0x7F
+    }
+
+    private mutating func parseEscape() throws -> Unicode.Scalar {
         let start = location()
         guard let c = peek() else {
             throw diagnostic("unterminated escape sequence", at: start)
@@ -598,7 +656,7 @@ public struct TOMLParser {
         case "r":  return "\r"
         case "\"": return "\""
         case "\\": return "\\"
-        case "0":  return "\0"
+        // No `\0` or `\e`: neither is in TOML 1.0.
         case "b":  return "\u{08}"
         case "f":  return "\u{0C}"
         case "u":  return try parseUnicodeEscape(digits: 4, start: start)
@@ -608,88 +666,252 @@ public struct TOMLParser {
         }
     }
 
-    private mutating func parseUnicodeEscape(digits: Int, start: SourceLocation) throws -> Character {
+    private mutating func parseUnicodeEscape(digits: Int, start: SourceLocation) throws -> Unicode.Scalar {
         var hex = ""
         for _ in 0 ..< digits {
-            guard let c = peek(), c.isHexDigit else {
+            // ASCII only: Character.isHexDigit also accepts fullwidth digits,
+            // which UInt32(_:radix:) then rejects.
+            guard let c = peek(), Self.digitValue(c, radix: 16) != nil else {
                 throw diagnostic("expected \(digits) hex digits in unicode escape", at: start)
             }
-            hex.append(c)
+            hex.unicodeScalars.append(c)
             advance()
         }
         guard let value = UInt32(hex, radix: 16), let scalar = Unicode.Scalar(value) else {
             throw diagnostic("'\(hex)' is not a valid unicode scalar", at: start)
         }
-        return Character(scalar)
+        return scalar
     }
 
     // MARK: - Number classification
 
-    private func parseInteger(_ token: String) -> Int? {
-        var text = token.replacingOccurrences(of: "_", with: "")
-
-        var sign = 1
-        if text.hasPrefix("-") { sign = -1; text.removeFirst() }
-        else if text.hasPrefix("+") { text.removeFirst() }
-
-        guard !text.isEmpty else { return nil }
-
-        let radix: Int
-        if text.hasPrefix("0x") { radix = 16; text.removeFirst(2) }
-        else if text.hasPrefix("0o") { radix = 8; text.removeFirst(2) }
-        else if text.hasPrefix("0b") { radix = 2; text.removeFirst(2) }
-        else { radix = 10 }
-
-        guard !text.isEmpty else { return nil }
-        // Parse the magnitude unsigned: |Int.min| does not fit in a signed Int,
-        // so `-9223372036854775808` was rejected as invalid.
-        guard let magnitude = UInt64(text, radix: radix) else { return nil }
-        if sign < 0 {
-            if magnitude == UInt64(Int.max) + 1 { return Int.min }
-            guard magnitude <= UInt64(Int.max) else { return nil }
-            return -Int(magnitude)
-        }
-        guard magnitude <= UInt64(Int.max) else { return nil }
-        return Int(magnitude)
+    private enum NumberParse {
+        case integer(Int)
+        case double(Double)
+        /// Number-shaped, but breaks a TOML rule.
+        case invalid(String, hint: String?)
+        case notANumber
     }
 
-    private func parseDouble(_ token: String) -> Double? {
-        let text = token.replacingOccurrences(of: "_", with: "")
-
-        switch text {
-        case "inf", "+inf": return .infinity
-        case "-inf":        return -.infinity
-        case "nan", "+nan", "-nan": return .nan
+    /// Classifies a bare token against the TOML 1.0 number grammar.
+    ///
+    /// Hand-written rather than delegated to `Int(_:)`/`Double(_:)`, because
+    /// those accept a superset: `UInt64("+5", radix: 16)` takes the sign after
+    /// a `0x` prefix, and `Double(".5")` takes a missing integer part.
+    private static func parseNumber(_ token: String) -> NumberParse {
+        switch token {
+        case "inf", "+inf": return .double(.infinity)
+        case "-inf":        return .double(-.infinity)
+        case "nan", "+nan", "-nan": return .double(.nan)
         default: break
         }
 
-        // Reject anything Double(_:) would accept but TOML would not, such as
-        // hex float literals.
-        guard text.contains(where: { $0 == "." || $0 == "e" || $0 == "E" }) else { return nil }
-        guard !text.lowercased().hasPrefix("0x") else { return nil }
-        return Double(text)
+        let s = Array(token.unicodeScalars)
+        guard !s.isEmpty else { return .notANumber }
+
+        var i = 0
+        var negative = false
+        if s[0] == "+" || s[0] == "-" {
+            negative = s[0] == "-"
+            i = 1
+        }
+        guard i < s.count, digitValue(s[i], radix: 10) != nil else {
+            // `.5`, `+.5`, `-_1`, `yes`: nothing digit-led.
+            if i < s.count, s[i] == "." || s[i] == "_" {
+                return .invalid("a number must start with a digit",
+                                hint: "write 0.5, not .5; underscores go between digits")
+            }
+            return .notANumber
+        }
+
+        // Prefixed integers. TOML gives them no sign at all.
+        if s.count - i >= 2, s[i] == "0", let radix = prefixRadix(s[i + 1]) {
+            if i > 0 {
+                return .invalid("hexadecimal, octal and binary integers cannot have a sign", hint: nil)
+            }
+            let digits = s[(i + 2)...]
+            guard isDigitRun(digits, radix: radix) else {
+                return .invalid("malformed \(radixName(radix)) integer",
+                                hint: "use digits \(radixDigits(radix)), optionally separated by single underscores")
+            }
+            guard let magnitude = UInt64(String(String.UnicodeScalarView(digits.filter { $0 != "_" })),
+                                         radix: radix),
+                  magnitude <= UInt64(Int.max) else {
+                return .invalid("integer out of range", hint: "integers must fit in a signed 64-bit value")
+            }
+            return .integer(Int(magnitude))
+        }
+
+        // Decimal: int-part [ "." frac ] [ e [sign] exp ].
+        func run(from start: Int) -> Int {
+            var end = start
+            while end < s.count, digitValue(s[end], radix: 10) != nil || s[end] == "_" { end += 1 }
+            return end
+        }
+
+        let intEnd = run(from: i)
+        let intPart = s[i ..< intEnd]
+        guard isDigitRun(intPart, radix: 10) else {
+            return .invalid("underscores must sit between two digits", hint: nil)
+        }
+        guard intPart.count == 1 || intPart.first != "0" else {
+            return .invalid("leading zeros are not allowed", hint: "write 123, not 0123")
+        }
+
+        var cursor = intEnd
+        var isFloat = false
+
+        if cursor < s.count, s[cursor] == "." {
+            let fracEnd = run(from: cursor + 1)
+            guard isDigitRun(s[(cursor + 1) ..< fracEnd], radix: 10) else {
+                return .invalid("a decimal point must have digits on both sides", hint: "write 1.0, not 1.")
+            }
+            cursor = fracEnd
+            isFloat = true
+        }
+
+        if cursor < s.count, s[cursor] == "e" || s[cursor] == "E" {
+            var expStart = cursor + 1
+            if expStart < s.count, s[expStart] == "+" || s[expStart] == "-" { expStart += 1 }
+            let expEnd = run(from: expStart)
+            guard isDigitRun(s[expStart ..< expEnd], radix: 10) else {
+                return .invalid("malformed exponent", hint: "for example 1e-5 or 2.5E+3")
+            }
+            cursor = expEnd
+            isFloat = true
+        }
+
+        guard cursor == s.count else { return .notANumber }
+
+        let cleaned = String(String.UnicodeScalarView(s.filter { $0 != "_" }))
+
+        if isFloat {
+            guard let value = Double(cleaned) else { return .notANumber }
+            return .double(value)
+        }
+
+        // Parse the magnitude unsigned: |Int.min| does not fit in a signed Int,
+        // so `-9223372036854775808` was rejected as invalid.
+        let digits = negative || cleaned.hasPrefix("+") ? String(cleaned.dropFirst()) : cleaned
+        guard let magnitude = UInt64(digits, radix: 10) else {
+            return .invalid("integer out of range", hint: "integers must fit in a signed 64-bit value")
+        }
+        if negative {
+            if magnitude == UInt64(Int.max) + 1 { return .integer(Int.min) }
+            guard magnitude <= UInt64(Int.max) else {
+                return .invalid("integer out of range", hint: "integers must fit in a signed 64-bit value")
+            }
+            return .integer(-Int(magnitude))
+        }
+        guard magnitude <= UInt64(Int.max) else {
+            return .invalid("integer out of range", hint: "integers must fit in a signed 64-bit value")
+        }
+        return .integer(Int(magnitude))
     }
 
+    /// Digits of `radix`, with single underscores allowed only between digits.
+    private static func isDigitRun(_ run: ArraySlice<Unicode.Scalar>, radix: Int) -> Bool {
+        guard let first = run.first, let last = run.last,
+              digitValue(first, radix: radix) != nil,
+              digitValue(last, radix: radix) != nil else { return false }
+        var previousWasUnderscore = false
+        for c in run {
+            if c == "_" {
+                if previousWasUnderscore { return false }
+                previousWasUnderscore = true
+            } else if digitValue(c, radix: radix) != nil {
+                previousWasUnderscore = false
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// ASCII only, unlike `Character.isHexDigit` / `isNumber`.
+    static func digitValue(_ c: Unicode.Scalar, radix: Int) -> Int? {
+        let v: Int
+        switch c.value {
+        case 0x30 ... 0x39: v = Int(c.value - 0x30)
+        case 0x41 ... 0x46: v = Int(c.value - 0x41 + 10)
+        case 0x61 ... 0x66: v = Int(c.value - 0x61 + 10)
+        default: return nil
+        }
+        return v < radix ? v : nil
+    }
+
+    private static func prefixRadix(_ c: Unicode.Scalar) -> Int? {
+        switch c {
+        case "x": return 16
+        case "o": return 8
+        case "b": return 2
+        default: return nil
+        }
+    }
+
+    private static func radixName(_ radix: Int) -> String {
+        switch radix {
+        case 16: return "hexadecimal"
+        case 8:  return "octal"
+        default: return "binary"
+        }
+    }
+
+    private static func radixDigits(_ radix: Int) -> String {
+        switch radix {
+        case 16: return "0-9 and a-f"
+        case 8:  return "0-7"
+        default: return "0 and 1"
+        }
+    }
+
+    /// A date or time literal, which this parser rejects explicitly.
+    ///
+    /// Only real date shapes count. An earlier "digit-led with an interior
+    /// dash" rule took `1e-5` and `1.5E-3` for dates while `-1e-5` parsed.
     private func looksLikeDateTime(_ token: String) -> Bool {
         if token.contains(":") { return true }
-        // 1979-05-27 style: digit-led with an interior dash.
-        guard let first = token.first, first.isNumber else { return false }
-        return token.dropFirst().contains("-")
+        let s = Array(token.unicodeScalars.prefix(10))
+        guard s.count == 10, s[4] == "-", s[7] == "-" else { return false }
+        return [0, 1, 2, 3, 5, 6, 8, 9].allSatisfy { Self.digitValue(s[$0], radix: 10) != nil }
     }
 
     // MARK: - Character classes
 
-    private func isBareKeyCharacter(_ c: Character) -> Bool {
-        c.isLetter || c.isNumber || c == "_" || c == "-"
+    private static func isASCIIAlphanumeric(_ c: Unicode.Scalar) -> Bool {
+        switch c.value {
+        case 0x30 ... 0x39, 0x41 ... 0x5A, 0x61 ... 0x7A: return true
+        default: return false
+        }
     }
 
-    private func isBareValueCharacter(_ c: Character) -> Bool {
-        c.isLetter || c.isNumber || "+-._:".contains(c)
+    /// ASCII bare keys per TOML 1.0, plus non-ASCII letters, digits and
+    /// combining marks, which the parser has always accepted (and TOML 1.1
+    /// allows).
+    private func isBareKeyCharacter(_ c: Unicode.Scalar) -> Bool {
+        if Self.isASCIIAlphanumeric(c) || c == "_" || c == "-" { return true }
+        guard c.value > 0x7F else { return false }
+        let p = c.properties
+        switch p.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark, .decimalNumber,
+             .letterNumber, .otherNumber:
+            return true
+        default:
+            return p.isAlphabetic
+        }
+    }
+
+    private func isBareValueCharacter(_ c: Unicode.Scalar) -> Bool {
+        if Self.isASCIIAlphanumeric(c) { return true }
+        switch c {
+        case "+", "-", ".", "_", ":": return true
+        default: return c.value > 0x7F && c.properties.isAlphabetic
+        }
     }
 
     // MARK: - Cursor
 
-    private func peek(_ offset: Int = 0) -> Character? {
+    private func peek(_ offset: Int = 0) -> Unicode.Scalar? {
         let i = index + offset
         return i < chars.count ? chars[i] : nil
     }
@@ -709,7 +931,7 @@ public struct TOMLParser {
         SourceLocation(line: line, column: column)
     }
 
-    private mutating func expect(_ c: Character, context: String, hint: String? = nil) throws {
+    private mutating func expect(_ c: Unicode.Scalar, context: String, hint: String? = nil) throws {
         guard peek() == c else {
             let found = peek().map { "'\($0)'" } ?? "end of file"
             throw diagnostic(
@@ -725,9 +947,7 @@ public struct TOMLParser {
     private mutating func expectLineEnd() throws {
         skipInlineWhitespace()
 
-        if peek() == "#" {
-            while let c = peek(), c != "\n" { advance() }
-        }
+        if peek() == "#" { try skipComment() }
 
         guard let c = peek() else { return }
         guard c == "\n" else {
@@ -745,15 +965,29 @@ public struct TOMLParser {
     }
 
     /// Skips whitespace, newlines and comments.
-    private mutating func skipTrivia() {
+    private mutating func skipTrivia() throws {
         while let c = peek() {
             if c == " " || c == "\t" || c == "\n" {
                 advance()
             } else if c == "#" {
-                while let ch = peek(), ch != "\n" { advance() }
+                try skipComment()
             } else {
                 return
             }
+        }
+    }
+
+    /// Consumes a comment up to its newline. TOML forbids control characters
+    /// other than tab here too.
+    private mutating func skipComment() throws {
+        while let c = peek(), c != "\n" {
+            if Self.isForbiddenControl(c) {
+                throw diagnostic(
+                    "control character U+\(String(format: "%04X", c.value)) is not allowed in a comment",
+                    at: location()
+                )
+            }
+            advance()
         }
     }
 
